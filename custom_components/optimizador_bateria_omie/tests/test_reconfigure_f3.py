@@ -335,3 +335,41 @@ class TestSchemaF6:
         assert datos["soc_stop_carga_default"] == 90
         assert datos["descarga_minima_backup_a"] == 30
         assert datos["margen_cobertura_wh"] == 5000.0
+
+
+class TestMigracionMaxTablas0164:
+    """0.16.4: migración puntual del default viejo max_tablas_tou_hora
+    2→4 en el arranque (los defaults nuevos no migran entradas
+    existentes; el 2/h dejó tramos críticos sin tabla viva)."""
+
+    @pytest.mark.asyncio
+    async def test_migra_el_dos_heredado(self):
+        from custom_components.optimizador_bateria_omie import (
+            _migrar_max_tablas_tou,
+        )
+
+        hass = MagicMock()
+        entry = MagicMock()
+        entry.data = {"max_tablas_tou_hora": 2, "otra": 1}
+
+        await _migrar_max_tablas_tou(hass, entry)
+
+        llamada = hass.config_entries.async_update_entry.call_args
+        assert llamada.kwargs["data"]["max_tablas_tou_hora"] == 4
+        # el resto de entry.data se preserva
+        assert llamada.kwargs["data"]["otra"] == 1
+
+    @pytest.mark.asyncio
+    async def test_no_toca_valores_del_usuario(self):
+        from custom_components.optimizador_bateria_omie import (
+            _migrar_max_tablas_tou,
+        )
+
+        for valor in (8, None):
+            hass = MagicMock()
+            entry = MagicMock()
+            entry.data = {"max_tablas_tou_hora": valor}
+
+            await _migrar_max_tablas_tou(hass, entry)
+
+            hass.config_entries.async_update_entry.assert_not_called()

@@ -1492,6 +1492,17 @@ class TestRearmeArranqueF52:
 class TestTablaTouF6:
     """F6/A: tabla ToU 250-279 como actuador del tramo."""
 
+    @pytest.fixture(autouse=True)
+    def _reloj_fijo(self):
+        """0.16.4: los segmentos caducados no se escriben — con el
+        reloj real, la tabla 09:15→10:00 del run de tests expiraría
+        según la hora de ejecución de la suite. Reloj fijo 09:30."""
+        with patch(
+            "custom_components.optimizador_bateria_omie.executor.datetime",
+            _Reloj0930,
+        ):
+            yield
+
     def _direcciones(self, mapa) -> list[int]:
         return [
             mapa.direccion("estandar", f"tou_{campo}_{i}", "control")
@@ -1607,7 +1618,13 @@ class TestTablaTouF6:
     ):
         executor = _executor(
             hass, mapa, escritor,
-            _tramo(ACCION_VENTA_RED, venta_w=4096.0),
+            PlanTramo(
+                fecha=HOY, tramo=39, hora="09:45",
+                accion=ACCION_VENTA_RED, potencia_bateria_w=0.0,
+                potencia_carga_red_w=0.0, potencia_venta_red_w=4096.0,
+                soc_previsto_pct=50.0,
+                precio_referencia_eur_kwh=0.08, ahorro_tramo_eur=0.0,
+            ),
             entry_data={"actuador_tou": True, "modo_activacion": "completo"},
         )
         executor._control_activo = True
@@ -1627,7 +1644,14 @@ class TestTablaTouF6:
         """0.16.2: la tabla vacía NO autoconsume en ToU — AUTOCONSUMO
         arma un segmento de descarga (flag 4, soc_stop = soc_min)."""
         executor = _executor(
-            hass, mapa, escritor, _tramo(ACCION_AUTOCONSUMO),
+            hass, mapa, escritor,
+            PlanTramo(
+                fecha=HOY, tramo=39, hora="09:45",
+                accion=ACCION_AUTOCONSUMO, potencia_bateria_w=0.0,
+                potencia_carga_red_w=0.0, potencia_venta_red_w=0.0,
+                soc_previsto_pct=50.0,
+                precio_referencia_eur_kwh=0.08, ahorro_tramo_eur=0.0,
+            ),
             entry_data={"actuador_tou": True, "modo_activacion": "completo"},
         )
         executor._control_activo = True
@@ -1816,6 +1840,16 @@ class TestTablaEquivalente0163:
     hasta las 04:01 con el plan pidiéndola desde las ~03:00.
     """
 
+    @pytest.fixture(autouse=True)
+    def _reloj_fijo(self):
+        """0.16.4: con el reloj real los segmentos de tests caducarían
+        según la hora de ejecución de la suite. Reloj fijo 09:30."""
+        with patch(
+            "custom_components.optimizador_bateria_omie.executor.datetime",
+            _Reloj0930,
+        ):
+            yield
+
     def _direcciones(self, mapa) -> list[int]:
         return [
             mapa.direccion("estandar", f"tou_{campo}_{i}", "control")
@@ -1943,7 +1977,13 @@ class TestTablaEquivalente0163:
         assert escritor.escribir_bloque.call_count == 5  # cuota gastada
 
         tabla_venta = executor._objetivos_tabla_tou(
-            _tramo(ACCION_VENTA_RED, venta_w=4096.0)
+            PlanTramo(
+                fecha=HOY, tramo=39, hora="09:45",
+                accion=ACCION_VENTA_RED, potencia_bateria_w=0.0,
+                potencia_carga_red_w=0.0, potencia_venta_red_w=4096.0,
+                soc_previsto_pct=50.0,
+                precio_referencia_eur_kwh=0.08, ahorro_tramo_eur=0.0,
+            )
         )
         resultado = await executor._escribir_tabla_tou(
             None, tabla_venta, "vigilante tou",
@@ -1951,6 +1991,110 @@ class TestTablaEquivalente0163:
         )
         assert resultado == "ok"
         assert escritor.escribir_bloque.call_count == 10
+
+
+class TestIncidente3011:
+    """0.16.4: punta del 30-nov con la batería a flote — presupuesto
+    heredado a 2/h, vigilante reparando un segmento caducado y estado
+    "fallback_bloqueado" congelado tras la reactivación manual."""
+
+    def _direcciones(self, mapa) -> list[int]:
+        return [
+            mapa.direccion("estandar", f"tou_{campo}_{i}", "control")
+            for campo in ("hora", "potencia", "vstop", "soc_stop", "flag")
+            for i in range(1, 7)
+        ]
+
+    def _tabla_carga(self, mapa, fin: int) -> dict[int, int]:
+        d = self._direcciones(mapa)
+        tabla = {addr: 0 for addr in d}
+        tabla.update(
+            {d[0]: 915, d[1]: fin, d[6]: 2750,
+             d[12]: 4900, d[18]: 95, d[24]: 5}
+        )
+        return tabla
+
+    @pytest.mark.asyncio
+    async def test_config_manda_sobre_el_default(
+        self, hass, mapa, escritor
+    ):
+        """0.16.4: el valor configurado manda (la migración 2→4 del
+        default viejo vive en el arranque de la integración, no aquí);
+        con 2 agotado, la 3.ª tabla de la hora se aplaza."""
+        executor = _executor(
+            hass, mapa, escritor, _tramo(ACCION_CARGA_RED),
+            entry_data={"max_tablas_tou_hora": 2},
+        )
+        executor._control_activo = True
+        with patch(
+            "custom_components.optimizador_bateria_omie.executor.datetime",
+            _Reloj0930,
+        ):
+            for fin in (1000, 1015):
+                resultado = await executor._escribir_tabla_tou(
+                    None, self._tabla_carga(mapa, fin), "test"
+                )
+                assert resultado == "ok"
+            resultado = await executor._escribir_tabla_tou(
+                None, self._tabla_carga(mapa, 1030), "test"
+            )
+        assert resultado == "aplazada"
+
+    @pytest.mark.asyncio
+    async def test_tabla_caducada_no_se_escribe(
+        self, hass, mapa, escritor
+    ):
+        """Segmento 18:00→18:15 escrito a las 18:15: muerto — no
+        gasta presupuesto ni deja al inversor sin segmento vivo."""
+        executor = _executor(
+            hass, mapa, escritor, _tramo(ACCION_CARGA_RED),
+        )
+        executor._control_activo = True
+        with patch(
+            "custom_components.optimizador_bateria_omie.executor.datetime",
+            _Reloj0930,
+        ):
+            resultado = await executor._escribir_tabla_tou(
+                None, self._tabla_carga(mapa, 915), "test"
+            )
+        assert resultado == "igual"
+        assert escritor.escribir_bloque.call_count == 0
+
+    @pytest.mark.asyncio
+    async def test_vigilante_objetivo_caducado_no_repara(
+        self, hass, mapa, escritor
+    ):
+        """El vigilante del 30-nov 18:15 reparó hacia un objetivo ya
+        caducado: quemó presupuesto y el inversor siguió sin nada
+        vivo en punta. Objetivo caducado → no se repara."""
+        executor = _executor(
+            hass, mapa, escritor, _tramo(ACCION_CARGA_RED),
+        )
+        executor._control_activo = True
+        executor._tabla_tou_objetivo = self._tabla_carga(mapa, 915)
+        # La tabla del inversor derivó (hora_1 pisada)
+        d = self._direcciones(mapa)
+        escritor._leidos[d[0]] = 9999
+        with patch(
+            "custom_components.optimizador_bateria_omie.executor.datetime",
+            _Reloj0930,
+        ):
+            await executor._async_vigilante_tou(None)
+        assert escritor.escribir_bloque.call_count == 0
+
+    @pytest.mark.asyncio
+    async def test_reactivacion_manual_limpia_fallback(
+        self, hass, mapa, escritor
+    ):
+        """Estado "fallback_bloqueado" clavado para siempre aunque el
+        control se reactivara a mano: el sensor mentía (30-nov)."""
+        executor = _executor(hass, mapa, escritor, _tramo(ACCION_CARGA_RED))
+        executor._estado = "fallback_bloqueado"
+
+        await executor.async_set_control_activo(True)
+
+        assert executor.control_activo is True
+        assert executor.estado != "fallback_bloqueado"
 
 
 class TestControlPersistente0154:
@@ -2053,6 +2197,15 @@ class TestControlPersistente0154:
 
 class TestVstopConfigurable0161:
     """0.16.1: el volt-stop del punto ToU es configurable (D2)."""
+
+    @pytest.fixture(autouse=True)
+    def _reloj_fijo(self):
+        """0.16.4: el segmento 10:00→10:15 no debe caducar (reloj 09:30)."""
+        with patch(
+            "custom_components.optimizador_bateria_omie.executor.datetime",
+            _Reloj0930,
+        ):
+            yield
 
     @pytest.mark.asyncio
     async def test_vstop_configurado_se_escribe(self, hass, mapa, escritor):

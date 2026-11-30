@@ -7,7 +7,7 @@ compromiso, D-F5.3.1), al togglear ``festivo_hoy``, por desviación de
 SOC y con el servicio ``regenerate_plan``. **Nunca escribe en el
 inversor.**
 """
-# versión 0.16.0
+# versión 0.16.4
 
 import logging
 from collections.abc import Callable
@@ -282,10 +282,18 @@ class CoordinadorPlan:
         # 0.15.1 — SOC congelado (datalogger caído): la entidad no
         # cambia de estado, la telemetría sella con la hora del sondeo
         # y el listener de eventos enmudece. Aviso audible.
+        # 0.16.4: congelado además BLOQUEA el replan de desviación —
+        # replanificar con el mismo SOC sellado no cambia el plan y
+        # cada recálculo genera tablas ToU que queman presupuesto
+        # (tormenta del 30-nov: 555 avisos de congelado en una tarde
+        # con el presupuesto a 2/h y el segmento de punta aplazado).
+        # Al recuperar datos, el primer evento/respaldo replanifica.
+        soc_congelado = False
         soc_ts = getattr(telemetria, "soc_ts", None)
         if soc_ts is not None:
             edad = (ahora - telemetria.soc_ts).total_seconds()
-            if edad > SOC_CONGELADO_AVISO_S:
+            soc_congelado = edad > SOC_CONGELADO_AVISO_S
+            if soc_congelado:
                 _LOGGER.warning(
                     "SOC congelado desde hace %.0f min (%.1f %% sin "
                     "actualizaciones de la entidad): los datos del "
@@ -312,7 +320,7 @@ class CoordinadorPlan:
                     ahora - self._ts_replan_desviacion
                 ).total_seconds() < COOLDOWN_DESVIACION_S
             )
-            if deviado and not en_enfriamiento:
+            if deviado and not en_enfriamiento and not soc_congelado:
                 self._ts_replan_desviacion = ahora
                 _LOGGER.warning(
                     "SOC real %.1f %% desviado del previsto %.1f %% "

@@ -18,6 +18,7 @@ from custom_components.optimizador_bateria_omie.cliente_omie import (
 from custom_components.optimizador_bateria_omie.const import (
     CONF_ENTITY_ID_CONSUMO_CASA,
     CONF_ENTITY_ID_PRODUCCION_FV,
+    CONF_MAX_TABLAS_TOU_HORA,
     CONF_VENTANA_HISTORICO,
     DEFAULT_DIAS_CACHE,
     DEFAULT_FUENTE_PRIORITARIA,
@@ -83,9 +84,31 @@ def _cargar_plataformas() -> None:
         importlib.import_module(f"{__name__}.{plataforma}")
 
 
+async def _migrar_max_tablas_tou(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """0.16.4: migra el default viejo ``max_tablas_tou_hora`` 2→4.
+
+    Las entradas configuradas con el 2 original lo llevan grabado en
+    ``entry.data`` y los defaults nuevos no migran solos: ese tope
+    dejó la carga del valle del 26-nov sin tabla viva y la punta del
+    30-nov con la batería a flote (todo "aplazada por presupuesto").
+    El 2 nunca fue una elección del usuario; si lo reconfigura a mano,
+    su valor manda y esta migración no vuelve a tocar la entrada.
+    """
+    if entry.data.get(CONF_MAX_TABLAS_TOU_HORA) == 2:
+        hass.config_entries.async_update_entry(
+            entry,
+            data={**entry.data, CONF_MAX_TABLAS_TOU_HORA: 4},
+        )
+        _LOGGER.info(
+            "max_tablas_tou_hora 2→4: migración del default viejo "
+            "(0.16.4; el 2/h dejó tramos críticos sin tabla viva)"
+        )
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Configuración de la integración."""
     hass.data.setdefault(DOMAIN, {})
+    await _migrar_max_tablas_tou(hass, entry)
 
     # ── F2: mapa de registros y Store de validación de familia ──
     mapa = MapaRegistros(hass)

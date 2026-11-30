@@ -22,7 +22,7 @@ jitter de Solarman ya no derriba el estado); las escrituras se cortan
 desde la PRIMERA observación y el fallback solo llega tras 600 s de
 caída continuada con carga activa.
 """
-# versión 0.16.3
+# versión 0.16.4
 
 import asyncio
 import logging
@@ -981,18 +981,51 @@ class EjecutorControl:
 
         return _cubre(aplicada) and _cubre(objetivo)
 
+    def _max_tablas_tou(self) -> int:
+        """Tope efectivo de tablas ToU por hora.
+
+        Las entradas configuradas con el default viejo (2) lo llevan
+        grabado en ``entry.data`` y los defaults nuevos no migran solos:
+        esa entrada dejó la carga del valle del 26-nov sin tabla viva y
+        la punta del 30-nov con la batería a flote. El arranque de la
+        integración migra 2→4 una sola vez (``__init__.py``); el valor
+        configurado manda a partir de ahí.
+        """
+        return int(self._param(
+            CONF_MAX_TABLAS_TOU_HORA, DEFAULT_MAX_TABLAS_TOU_HORA
+        ))
+
+    def _tabla_tou_expirada(
+        self, tabla: dict[int, int] | None, ahora: datetime | None = None
+    ) -> bool:
+        """¿El segmento 1 de la tabla ya terminó? (0.16.4)
+
+        El vigilante del 30-nov 18:15 reparó una deriva escribiendo el
+        objetivo de un segmento 18:00→18:15 ya caducado: gastó
+        presupuesto y dejó al inversor sin segmento vivo (batería a
+        flote comprando en punta). Una tabla caducada no se escribe:
+        el plan traerá el objetivo vigente en el próximo tramo.
+        """
+        if not tabla:
+            return False
+        d = self._direcciones_tabla_tou()
+        if tabla.get(d[24], 0) == 0:
+            return False  # tabla limpia: estado permanente válido
+        fin = tabla.get(d[1], 0)
+        if fin <= 0:
+            return False
+        actual = (ahora or datetime.now()).astimezone()
+        return fin <= actual.hour * 100 + actual.minute
+
     def _presupuesto_tablas(self) -> bool:
-        """¿Queda presupuesto de tablas en la ventana de 1 h? (2/h)."""
+        """¿Queda presupuesto de tablas en la ventana de 1 h? (suelo 4)."""
         ahora = datetime.now(tz=UTC)
         self._tablas_ts = [
             ts
             for ts in self._tablas_ts
             if (ahora - ts).total_seconds() <= 3600
         ]
-        maximo = int(self._param(
-            CONF_MAX_TABLAS_TOU_HORA, DEFAULT_MAX_TABLAS_TOU_HORA
-        ))
-        return len(self._tablas_ts) < maximo
+        return len(self._tablas_ts) < self._max_tablas_tou()
 
     async def _escribir_tabla_tou(
         self,
@@ -1034,6 +1067,15 @@ class EjecutorControl:
                 tabla.get(self._direcciones_tabla_tou()[0], 0),
             )
             return "igual"
+        # 0.16.4: segmento caducado → no se escribe (gasta presupuesto
+        # y el inversor queda igualmente sin segmento vivo)
+        if self._tabla_tou_expirada(tabla):
+            _LOGGER.debug(
+                "Tabla ToU caducada (hora_fin %d ya pasada): no se "
+                "escribe",
+                tabla.get(self._direcciones_tabla_tou()[1], 0),
+            )
+            return "igual"
         # Blindaje defensivo: la tabla solo puede ser 250-279 (YAML)
         direcciones = self._direcciones_tabla_tou()
         assert set(tabla) == set(direcciones), (
@@ -1054,9 +1096,7 @@ class EjecutorControl:
                 "Presupuesto de tablas ToU agotado: %d/%d en la última "
                 "hora; el tramo vuelve a intentarse en su momento",
                 len(self._tablas_ts),
-                int(self._param(
-                    CONF_MAX_TABLAS_TOU_HORA, DEFAULT_MAX_TABLAS_TOU_HORA
-                )),
+                self._max_tablas_tou(),
             )
             await self._auditar(
                 tramo, tabla, ejecutada=False,
@@ -1201,6 +1241,19 @@ class EjecutorControl:
             )
         ):
             self._ts_vigilante = None
+            return
+        # 0.16.4: objetivo caducado → reparar hacia él no sirve de
+        # nada (incidente 30-nov 18:15: reparó el segmento 18:00-18:15
+        # ya muerto, quemó presupuesto y el inversor quedó sin
+        # segmento vivo en punta); el plan traerá el objetivo vigente
+        if self._tabla_tou_expirada(self._tabla_tou_objetivo):
+            _LOGGER.debug(
+                "Vigilante ToU: objetivo caducado (hora_fin %d); se "
+                "espera al objetivo del tramo vigente",
+                self._tabla_tou_objetivo.get(
+                    self._direcciones_tabla_tou()[1], 0
+                ),
+            )
             return
         _LOGGER.warning(
             "Vigilante ToU: la tabla del inversor derivó del objetivo "
@@ -2011,6 +2064,14 @@ class EjecutorControl:
             self._control_activo = True
             self._control_deseado = True
             self._persistir_control_deseado(True)
+            # 0.16.4: la reactivación manual LIMPIA el fallback —
+            # ``_actualizar_estado`` lo clava a propósito (regla dura
+            # §1), pero tras la intervención humana el sensor
+            # diagnóstico debe volver a reflejar la realidad (30-nov:
+            # control ON y escribiendo con el estado congelado en
+            # "fallback_bloqueado", imposible de diagnosticar)
+            if self._estado == ESTADO_CONTROL_FALLBACK_BLOQUEADO:
+                self._estado = ESTADO_CONTROL_INACTIVO
             _LOGGER.info(
                 "control_activo ON: escrituras reales habilitadas "
                 "(bajo salvaguardas)"

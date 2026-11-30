@@ -860,16 +860,16 @@ class TestRespaldoDesviacion0151:
         )
 
     @pytest.mark.asyncio
-    async def test_entidad_congelada_dispara_respaldo(
+    async def test_entidad_congelada_avisa_y_no_replanifica(
         self, coordinador, coordinador_telemetria, caplog
     ):
-        # Sin déficit: el respaldo dispara solo por desviación. El
-        # congelado se calcula DENTRO del reloj fijo (edad real 2 h)
+        """0.16.4: con el SOC congelado el dato es ficción — el aviso
+        suena pero NO se replanifica (repetir el recálculo con el
+        mismo SOC sellado solo genera tablas que queman presupuesto;
+        tormenta del 30-nov)."""
         with patch.object(
             coordinador, "async_recalcular", AsyncMock()
         ) as recalc, _fijar_reloj(9 * 60), caplog.at_level(logging.WARNING):
-            # Reloj del coordinador: hoy 09:00 (fijar_reloj solo parchea
-            # el módulo del coordinador). Congelado = 2 h antes.
             base = datetime.now().astimezone().replace(
                 hour=9, minute=0, second=0, microsecond=0
             )
@@ -880,9 +880,26 @@ class TestRespaldoDesviacion0151:
             )
             await coordinador._async_check_cobertura()
 
-        recalc.assert_awaited_once_with("desviacion_soc")
+        recalc.assert_not_awaited()
         assert "SOC congelado" in caplog.text
-        assert "respaldo periódico" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_desviacion_con_soc_fresco_si_replanifica(
+        self, coordinador, coordinador_telemetria
+    ):
+        """0.16.4: mismo esquema que el congelado pero con sello
+        fresco (listener muerto, dato vivo): el respaldo SÍ dispara."""
+        self._coordinador_con_previsto(
+            coordinador, coordinador_telemetria,
+            previsto=95.0, soc=60.0,
+            soc_ts=datetime.now(tz=UTC),
+        )
+        with patch.object(
+            coordinador, "async_recalcular", AsyncMock()
+        ) as recalc, _fijar_reloj(9 * 60):
+            await coordinador._async_check_cobertura()
+
+        recalc.assert_awaited_once_with("desviacion_soc")
 
     @pytest.mark.asyncio
     async def test_respaldo_respeta_cooldown(
