@@ -7,7 +7,7 @@ compromiso, D-F5.3.1), al togglear ``festivo_hoy``, por desviación de
 SOC y con el servicio ``regenerate_plan``. **Nunca escribe en el
 inversor.**
 """
-# versión 0.16.4
+# versión 0.16.6
 
 import logging
 from collections.abc import Callable
@@ -95,6 +95,16 @@ COOLDOWN_DESVIACION_S = 900.0
 # (datalogger caído) → el dato es viejo aunque la telemetría lo selle
 # con la hora del sondeo. WARNING audible en el check periódico.
 SOC_CONGELADO_AVISO_S = 900.0
+# 0.16.6: puerta del replan de desviación con datos rancios. El umbral
+# del AVISO (15 min) no vale como puerta: con un datalogger que tarda
+# 16-26 min entre sondeos bloqueaba el respaldo casi siempre y el plan
+# caducaba durante horas (1-dic 16:24: previsto 94 % vs real 45 % toda
+# la tarde, sin CARGA_RED para la punta). 45 min = solo un dato
+# verdaderamente muerto bloquea; la tormenta de tablas que motivó la
+# puerta original quedó ya mitigada por la idempotencia "equivalente
+# en curso" (0.16.3), los segmentos caducados (0.16.4) y el presupuesto
+# migrado a 4.
+PUERTA_REPLAN_CONGELADO_S = 2700.0
 
 
 def _tramo_actual_index(ahora: datetime | None = None) -> int:
@@ -282,18 +292,18 @@ class CoordinadorPlan:
         # 0.15.1 — SOC congelado (datalogger caído): la entidad no
         # cambia de estado, la telemetría sella con la hora del sondeo
         # y el listener de eventos enmudece. Aviso audible.
-        # 0.16.4: congelado además BLOQUEA el replan de desviación —
-        # replanificar con el mismo SOC sellado no cambia el plan y
-        # cada recálculo genera tablas ToU que queman presupuesto
-        # (tormenta del 30-nov: 555 avisos de congelado en una tarde
-        # con el presupuesto a 2/h y el segmento de punta aplazado).
-        # Al recuperar datos, el primer evento/respaldo replanifica.
-        soc_congelado = False
+        # 0.16.4/0.16.6: un dato rancio además BLOQUEA el replan de
+        # desviación (replanificar con el mismo SOC sellado no cambia
+        # el plan y quema presupuesto de tablas) — pero solo si está
+        # VERDADERAMENTE muerto (> PUERTA_REPLAN_CONGELADO_S): con un
+        # datalogger lento (16-26 min entre sondeos) el umbral de aviso
+        # (15 min) bloqueaba casi siempre y el plan caducaba durante
+        # horas. Al llegar dato fresco, listener o respaldo replanifican.
+        soc_viejo = False
         soc_ts = getattr(telemetria, "soc_ts", None)
         if soc_ts is not None:
             edad = (ahora - telemetria.soc_ts).total_seconds()
-            soc_congelado = edad > SOC_CONGELADO_AVISO_S
-            if soc_congelado:
+            if edad > SOC_CONGELADO_AVISO_S:
                 _LOGGER.warning(
                     "SOC congelado desde hace %.0f min (%.1f %% sin "
                     "actualizaciones de la entidad): los datos del "
@@ -301,6 +311,7 @@ class CoordinadorPlan:
                     edad / 60,
                     telemetria.soc,
                 )
+            soc_viejo = edad > PUERTA_REPLAN_CONGELADO_S
 
         # 0.15.1 — respaldo periódico de desviación: el listener de
         # eventos es el detector primario (D11), pero una entidad
@@ -320,7 +331,7 @@ class CoordinadorPlan:
                     ahora - self._ts_replan_desviacion
                 ).total_seconds() < COOLDOWN_DESVIACION_S
             )
-            if deviado and not en_enfriamiento and not soc_congelado:
+            if deviado and not en_enfriamiento and not soc_viejo:
                 self._ts_replan_desviacion = ahora
                 _LOGGER.warning(
                     "SOC real %.1f %% desviado del previsto %.1f %% "

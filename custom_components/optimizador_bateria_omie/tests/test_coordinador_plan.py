@@ -902,6 +902,30 @@ class TestRespaldoDesviacion0151:
         recalc.assert_awaited_once_with("desviacion_soc")
 
     @pytest.mark.asyncio
+    async def test_datalogger_lento_replanifica(
+        self, coordinador, coordinador_telemetria, caplog
+    ):
+        """0.16.6: 25 min entre sondeos no es un dato muerto — el
+        aviso suena pero el respaldo replanifica (la puerta de 15 min
+        del 0.16.4 dejaba el plan caducado durante horas con el
+        datalogger lento: 1-dic 16:24, previsto 94 % vs real 45 %)."""
+        with patch.object(
+            coordinador, "async_recalcular", AsyncMock()
+        ) as recalc, _fijar_reloj(9 * 60), caplog.at_level(logging.WARNING):
+            base = datetime.now().astimezone().replace(
+                hour=9, minute=0, second=0, microsecond=0
+            )
+            lento = base - timedelta(minutes=25)
+            self._coordinador_con_previsto(
+                coordinador, coordinador_telemetria,
+                previsto=95.0, soc=60.0, soc_ts=lento,
+            )
+            await coordinador._async_check_cobertura()
+
+        recalc.assert_awaited_once_with("desviacion_soc")
+        assert "SOC congelado" in caplog.text  # el aviso sigue sonando
+
+    @pytest.mark.asyncio
     async def test_respaldo_respeta_cooldown(
         self, coordinador, coordinador_telemetria
     ):
