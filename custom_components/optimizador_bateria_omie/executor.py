@@ -22,7 +22,7 @@ jitter de Solarman ya no derriba el estado); las escrituras se cortan
 desde la PRIMERA observación y el fallback solo llega tras 600 s de
 caída continuada con carga activa.
 """
-# versión 0.16.7
+# versión 0.16.8
 
 import asyncio
 import logging
@@ -1180,16 +1180,36 @@ class EjecutorControl:
             self._tabla_tou_aplicada = tabla
             self._fallos_consecutivos = 0
         elif verificado == "fallo":
-            self._fallos_consecutivos += 1
-            if (
-                self._fallos_consecutivos
-                >= FALLOS_VERIFY_FALLBACK
-            ):
-                await self._async_fallback(
-                    f"verify de tabla ToU fallido "
-                    f"{self._fallos_consecutivos} veces consecutivas"
+            # 0.16.8: distinguir escritura RECHAZADA de tabla PISADA
+            # por algo externo (push del datalogger/nube — 11 derivas
+            # el 30-nov y fallbacks del 1-dic a las 20:45 y 00:00 con
+            # el lock de escritura activo). Si lo leído no es ni lo
+            # escrito ni la tabla previa, un tercero escribió DESPUÉS
+            # de nosotros: la escritura funcionó, no cuenta para el
+            # fallback (que existe para "no podemos escribir") y la
+            # deriva la repara el vigilante. Solo la lectura de la
+            # tabla PREVIA (nuestra escritura ignorada) acumula.
+            pisada_externa = (
+                self._tabla_tou_aplicada is not None
+                and leida != self._tabla_tou_aplicada
+            )
+            if pisada_externa:
+                _LOGGER.warning(
+                    "Verify de tabla ToU fallido pero la tabla leída "
+                    "no es la previa (¿push del datalogger/nube?): no "
+                    "cuenta para el fallback; el vigilante reparará"
                 )
-                return "fallback"
+            else:
+                self._fallos_consecutivos += 1
+                if (
+                    self._fallos_consecutivos
+                    >= FALLOS_VERIFY_FALLBACK
+                ):
+                    await self._async_fallback(
+                        f"verify de tabla ToU fallido "
+                        f"{self._fallos_consecutivos} veces consecutivas"
+                    )
+                    return "fallback"
         return verificado
 
     async def _leer_tabla_tou(self) -> dict[int, int]:

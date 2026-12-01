@@ -2339,3 +2339,96 @@ class TestVstopConfigurable0161:
             for campo in ('hora', 'potencia', 'vstop', 'soc_stop', 'flag')
             for i in range(1, 7)
         ]
+
+
+class TestPisadaExterna0168:
+    """0.16.8: fallbacks del 1-dic 20:45 y 00:00 con el lock de la
+    0.16.5 activo — el datalogger pisa la tabla ToU entre nuestra
+    escritura y la relectura de verify. La lectura AJENA no acumula
+    hacia el fallback (podemos escribir; la deriva la repara el
+    vigilante); solo la escritura ignorada (lectura = tabla previa
+    aplicada) acumula, que es el caso real de "no podemos escribir"."""
+
+    @pytest.fixture(autouse=True)
+    def _reloj_fijo(self):
+        with patch(
+            "custom_components.optimizador_bateria_omie.executor.datetime",
+            _Reloj0930,
+        ):
+            yield
+
+    def _direcciones(self, mapa) -> list[int]:
+        return [
+            mapa.direccion("estandar", f"tou_{campo}_{i}", "control")
+            for campo in ("hora", "potencia", "vstop", "soc_stop", "flag")
+            for i in range(1, 7)
+        ]
+
+    def _tabla_carga(self, mapa, fin: int) -> dict[int, int]:
+        d = self._direcciones(mapa)
+        tabla = {addr: 0 for addr in d}
+        tabla.update(
+            {d[0]: 915, d[1]: fin, d[6]: 2750,
+             d[12]: 4900, d[18]: 95, d[24]: 5}
+        )
+        return tabla
+
+    @pytest.mark.asyncio
+    async def test_pisada_externa_no_dispara_fallback(
+        self, hass, mapa, escritor
+    ):
+        """Push de la nube: pisa hora_1 después de cada bloque escrito
+        — verify "falla" 4 veces pero lo leído nunca es la tabla
+        previa aplicada: no acumula, no hay fallback."""
+        executor = _executor(
+            hass, mapa, escritor, _tramo(ACCION_CARGA_RED),
+            entry_data={"max_tablas_tou_hora": 20},
+        )
+        executor._control_activo = True
+        d = self._direcciones(mapa)
+        assert await executor._escribir_tabla_tou(
+            None, self._tabla_carga(mapa, 1000), "test"
+        ) == "ok"
+
+        async def _escribir_y_pisar(addr, valores):
+            for i, v in enumerate(valores):
+                escritor._leidos[addr + i] = v
+            # Push del datalogger/nube: pisa hora_1 con valor ajeno
+            escritor._leidos[d[0]] = 9999
+
+        escritor.escribir_bloque = AsyncMock(side_effect=_escribir_y_pisar)
+        for _ in range(4):
+            resultado = await executor._escribir_tabla_tou(
+                None, self._tabla_carga(mapa, 1015), "test"
+            )
+            assert resultado == "fallo"
+        assert executor._fallos_consecutivos == 0
+        assert executor.estado != "fallback_bloqueado"
+
+    @pytest.mark.asyncio
+    async def test_escritura_rechazada_si_dispara_fallback(
+        self, hass, mapa, escritor
+    ):
+        """Escritura ignorada (la relectura devuelve la tabla previa
+        aplicada): 3 fallos consecutivos → fallback_bloqueado, como
+        antes — la 0.16.8 no abre la puerta a falsos negativos."""
+        executor = _executor(
+            hass, mapa, escritor, _tramo(ACCION_CARGA_RED),
+            entry_data={"max_tablas_tou_hora": 20},
+        )
+        executor._control_activo = True
+        assert await executor._escribir_tabla_tou(
+            None, self._tabla_carga(mapa, 1000), "test"
+        ) == "ok"
+
+        async def _ignorar(addr, valores):
+            return None  # el datalogger no aplica nada
+
+        escritor.escribir_bloque = AsyncMock(side_effect=_ignorar)
+        resultado = None
+        for _ in range(3):
+            resultado = await executor._escribir_tabla_tou(
+                None, self._tabla_carga(mapa, 1015), "test"
+            )
+        assert resultado == "fallback"
+        assert executor.estado == "fallback_bloqueado"
