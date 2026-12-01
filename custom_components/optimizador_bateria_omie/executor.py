@@ -22,7 +22,7 @@ jitter de Solarman ya no derriba el estado); las escrituras se cortan
 desde la PRIMERA observación y el fallback solo llega tras 600 s de
 caída continuada con carga activa.
 """
-# versión 0.16.4
+# versión 0.16.5
 
 import asyncio
 import logging
@@ -409,6 +409,12 @@ class EjecutorControl:
         self._aviso_fallo_emitido = False
         self._listeners: list[Callable[[], None]] = []
         self._cancelar_plan: Callable[[], None] | None = None
+        # 0.16.5: exclusion mutua de escritura — el plan (callback o
+        # tick de tramo) y el vigilante ToU disparan a la vez en los
+        # límites de tramo y sus escrituras Modbus se pisaban la
+        # relectura (fallback del 1-dic 01:00:05: verify de tabla
+        # fallido 3 y 4 veces EN EL MISMO segundo). Un solo escritor.
+        self._bloqueo_escritura = asyncio.Lock()
 
     # ─── Registro de entidades ───
 
@@ -1260,13 +1266,16 @@ class EjecutorControl:
             "(¿push de la nube/datalogger?): reparando"
         )
         try:
-            resultado = await self._escribir_tabla_tou(
-                None,
-                self._tabla_tou_objetivo,
-                "vigilante tou",
-                forzar=True,
-                exento_presupuesto=True,
-            )
+            # 0.16.5: misma exclusion mutua que el plan — nunca dos
+            # escritores concurrentes sobre el datalogger
+            async with self._bloqueo_escritura:
+                resultado = await self._escribir_tabla_tou(
+                    None,
+                    self._tabla_tou_objetivo,
+                    "vigilante tou",
+                    forzar=True,
+                    exento_presupuesto=True,
+                )
         except ErrorEscrituraSolarman as err:
             self._ts_vigilante = ahora_utc
             await self._auditar(
@@ -1505,6 +1514,19 @@ class EjecutorControl:
     # ─── Ejecución de tramo ───
 
     async def async_aplicar_tramo(self, motivo: str) -> None:
+        """Aplica el tramo bajo exclusion mutua de escritura (0.16.5).
+
+        El plan (callback/tramo) y el vigilante ToU disparan a la vez
+        en los límites de tramo: sin bloqueo, dos escrituras Modbus
+        concurrentes se pisaban la relectura del write-verify y los
+        fallos se contaban por partida doble (fallback del 1-dic
+        01:00:05 con el contador saltando 3→4 en el mismo segundo).
+        Un solo escritor en el inversor, siempre.
+        """
+        async with self._bloqueo_escritura:
+            await self._aplicar_tramo_interno(motivo)
+
+    async def _aplicar_tramo_interno(self, motivo: str) -> None:
         """Traduce y aplica el tramo actual (o el modo manual).
 
         Con ``control_activo`` OFF todo queda **simulado**: se traduce y

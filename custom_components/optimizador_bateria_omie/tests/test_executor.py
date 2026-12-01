@@ -4,6 +4,7 @@ Sin hardware ni red: el escritor es un mock inyectado y las direcciones
 salen del registers.yaml empaquetado (nunca hardcodeadas).
 """
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -2095,6 +2096,84 @@ class TestIncidente3011:
 
         assert executor.control_activo is True
         assert executor.estado != "fallback_bloqueado"
+
+
+class TestExclusionMutua0165:
+    """0.16.5: fallback del 1-dic 01:00:05 — verify de tabla fallido
+    3 y 4 veces EN EL MISMO segundo: plan y vigilante escribían a la
+    vez en el límite de tramo y se pisaban la relectura. Un escritor."""
+
+    def _sin_interleave(self, eventos: list[tuple]) -> None:
+        abiertos = 0
+        for tipo, _ in eventos:
+            abiertos += 1 if tipo == "ini" else -1
+            assert abiertos in (0, 1)
+
+    @pytest.mark.asyncio
+    async def test_aplicaciones_simultaneas_se_serializan(
+        self, hass, mapa, escritor
+    ):
+        executor = _executor(hass, mapa, escritor, _tramo(ACCION_CARGA_RED))
+        eventos: list[tuple[str, str]] = []
+
+        async def _interno(motivo: str) -> None:
+            eventos.append(("ini", motivo))
+            await asyncio.sleep(0.02)
+            eventos.append(("fin", motivo))
+
+        with patch.object(
+            executor, "_aplicar_tramo_interno", side_effect=_interno
+        ):
+            await asyncio.gather(
+                executor.async_aplicar_tramo("plan"),
+                executor.async_aplicar_tramo("tramo"),
+                executor.async_aplicar_tramo("desviacion"),
+            )
+
+        self._sin_interleave(eventos)
+        assert len(eventos) == 6  # los tres corrieron
+
+    @pytest.mark.asyncio
+    async def test_vigilante_y_plan_no_escriben_a_la_vez(
+        self, hass, mapa, escritor
+    ):
+        """La reparación del vigilante comparte el bloqueo con el plan:
+        dos escrituras Modbus concurrentes al datalogger eran la
+        causa del fallback (verify pisándose las relecturas)."""
+        tramos = TestTablaTouF6()._plan_run_carga()
+        executor = _executor(
+            hass, mapa, escritor, tramos[1],
+            entry_data={"actuador_tou": True, "modo_activacion": "completo"},
+        )
+        executor.coordinador_plan.plan = SimpleNamespace(tramos=tramos)
+        executor._control_activo = True
+        # Objetivo del vigilante con deriva real en el inversor
+        d = TestTablaTouF6()._direcciones(mapa)
+        executor._tabla_tou_objetivo = TestIncidente3011()._tabla_carga(
+            mapa, 1000
+        )
+        escritor._leidos[d[0]] = 9999  # hora_1 pisada → deriva
+        eventos: list[tuple[str, str]] = []
+
+        async def _escritura_lenta(*args, **kwargs) -> str:
+            eventos.append(("ini", args[2]))
+            await asyncio.sleep(0.02)
+            eventos.append(("fin", args[2]))
+            return "ok"
+
+        with patch.object(
+            executor, "_escribir_tabla_tou", side_effect=_escritura_lenta
+        ), patch(
+            "custom_components.optimizador_bateria_omie.executor.datetime",
+            _Reloj0930,
+        ):
+            await asyncio.gather(
+                executor.async_aplicar_tramo("tramo"),
+                executor._async_vigilante_tou(None),
+            )
+
+        self._sin_interleave(eventos)
+        assert len(eventos) == 4  # el plan y la reparación, cada uno
 
 
 class TestControlPersistente0154:
