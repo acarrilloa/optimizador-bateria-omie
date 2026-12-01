@@ -889,10 +889,16 @@ class TestRespaldoDesviacion0151:
     ):
         """0.16.4: mismo esquema que el congelado pero con sello
         fresco (listener muerto, dato vivo): el respaldo SÍ dispara."""
+        # Sello alineado al reloj fijo (09:00): con ``now`` real el
+        # test dependía de la hora de ejecución y el SOC parecía
+        # congelado (puerta 0.16.6) si la suite corría de madrugada.
+        base = datetime.now().astimezone().replace(
+            hour=9, minute=0, second=0, microsecond=0
+        )
         self._coordinador_con_previsto(
             coordinador, coordinador_telemetria,
             previsto=95.0, soc=60.0,
-            soc_ts=datetime.now(tz=UTC),
+            soc_ts=base - timedelta(minutes=5),
         )
         with patch.object(
             coordinador, "async_recalcular", AsyncMock()
@@ -929,12 +935,16 @@ class TestRespaldoDesviacion0151:
     async def test_respaldo_respeta_cooldown(
         self, coordinador, coordinador_telemetria
     ):
-        from datetime import UTC as _UTC
-
-        congelado = datetime.now(tz=_UTC)
+        # Sello alineado al reloj fijo (09:00), fresco (v. test de
+        # arriba): la primera pasada replanifica y el cooldown de
+        # 15 min bloquea la segunda inmediata.
+        base = datetime.now().astimezone().replace(
+            hour=9, minute=0, second=0, microsecond=0
+        )
         self._coordinador_con_previsto(
             coordinador, coordinador_telemetria,
-            previsto=95.0, soc=60.0, soc_ts=congelado,
+            previsto=95.0, soc=60.0,
+            soc_ts=base - timedelta(minutes=5),
         )
         with patch.object(
             coordinador, "async_recalcular", AsyncMock()
