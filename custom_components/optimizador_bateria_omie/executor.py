@@ -22,7 +22,7 @@ jitter de Solarman ya no derriba el estado); las escrituras se cortan
 desde la PRIMERA observación y el fallback solo llega tras 600 s de
 caída continuada con carga activa.
 """
-# versión 0.16.5
+# versión 0.16.7
 
 import asyncio
 import logging
@@ -543,11 +543,33 @@ class EjecutorControl:
         if tramo.accion == ACCION_MANTENER:
             return {}
         if tramo.accion == ACCION_AUTOCONSUMO:
-            return {
+            objetivos = {
                 addr_carga: limite_carga,
                 addr_red: 0,
                 addr_habilitar: 0,
             }
+            # 0.16.7: el 211 heredado no es neutro — tras una CARGA_RED
+            # queda a 0 (receta D1) y con 211=0 el inversor NO
+            # descarga aunque el segmento ToU flag 4 esté vivo
+            # (incidente 1-dic 17:15-18:15: casa importando 522 W con
+            # la batería al 43 % a flote y la tabla en vivo correcta;
+            # "se reactivó" sola al llegar el tramo VENTA de punta, que
+            # sí escribe 211). Con el respaldo de descarga armado
+            # (autoconsumo_descarga), se fija la corriente de descarga
+            # equivalente a potencia_max_descarga — coherente con la
+            # potencia del segmento ToU.
+            descarga_auto = bool(self._param(
+                CONF_AUTOCONSUMO_DESCARGA, DEFAULT_AUTOCONSUMO_DESCARGA
+            ))
+            if self._actuador_tou() and descarga_auto:
+                objetivos[addr_descarga] = self._recortar_corriente(
+                    "corriente_descarga",
+                    float(self._param(
+                        CONF_POTENCIA_MAX_DESCARGA,
+                        DEFAULT_POTENCIA_MAX_DESCARGA,
+                    )) / voltaje,
+                )
+            return objetivos
         if tramo.accion == ACCION_CARGA_RED:
             corriente = self._recortar_corriente(
                 "corriente_carga_red", tramo.potencia_carga_red_w / voltaje

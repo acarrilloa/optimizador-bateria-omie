@@ -1643,7 +1643,11 @@ class TestTablaTouF6:
         self, hass, mapa, escritor
     ):
         """0.16.2: la tabla vacía NO autoconsume en ToU — AUTOCONSUMO
-        arma un segmento de descarga (flag 4, soc_stop = soc_min)."""
+        arma un segmento de descarga (flag 4, soc_stop = soc_min).
+        0.16.7: además fija el 211 — heredado a 0 tras una CARGA_RED,
+        dejaba el inversor sin descarga aunque el segmento flag 4
+        viviera en la tabla (incidente 1-dic: casa importando con la
+        batería a flote y la tabla en vivo correcta)."""
         executor = _executor(
             hass, mapa, escritor,
             PlanTramo(
@@ -1665,13 +1669,23 @@ class TestTablaTouF6:
         # potencia del punto = potencia_max_descarga (5000 W)
         assert escritor._leidos[d[6]] == 5000
         assert escritor._leidos[232] == 0  # amperajes seguros
+        # 0.16.7: 211 = corriente de descarga equivalente (5000/51.2)
+        escrituras = _escrituras(escritor)
+        assert escrituras[211] == round(5000.0 / VOLTAJE)
 
     @pytest.mark.asyncio
     async def test_autoconsumo_descarga_off_deja_tabla_vacia(
         self, hass, mapa, escritor
     ):
         executor = _executor(
-            hass, mapa, escritor, _tramo(ACCION_AUTOCONSUMO),
+            hass, mapa, escritor,
+            PlanTramo(
+                fecha=HOY, tramo=39, hora="09:45",
+                accion=ACCION_AUTOCONSUMO, potencia_bateria_w=0.0,
+                potencia_carga_red_w=0.0, potencia_venta_red_w=0.0,
+                soc_previsto_pct=50.0,
+                precio_referencia_eur_kwh=0.08, ahorro_tramo_eur=0.0,
+            ),
             entry_data={
                 "actuador_tou": True,
                 "modo_activacion": "completo",
@@ -1685,6 +1699,8 @@ class TestTablaTouF6:
         d = self._direcciones(mapa)
         assert all(escritor._leidos.get(addr, 0) == 0 for addr in d)
         assert escritor._leidos[232] == 0  # amperajes seguros
+        # Sin respaldo de descarga: el 211 no se toca (float deseado)
+        assert 211 not in _escrituras(escritor)
 
     @pytest.mark.asyncio
     async def test_presupuesto_tablas_aplaza(self, hass, mapa, escritor):
