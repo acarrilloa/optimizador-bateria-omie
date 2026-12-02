@@ -1,5 +1,5 @@
 """Telemetría del inversor: dataclass, Store de validación y coordinador."""
-# versión 0.11.2
+# versión 0.16.10
 
 import logging
 from dataclasses import dataclass
@@ -61,6 +61,13 @@ class TelemetriaInversor:
     # SOC congelado por caída del datalogger: ``ts_actualizacion`` es
     # la hora del SONDEO y no distingue un valor viejo repetido.
     soc_ts: datetime | None = None
+    # 0.16.10: HA no reescribe un estado idéntico, así que una batería
+    # descansando en su suelo (SOC plano) deja ``soc_ts`` clavado
+    # aunque el pipeline esté vivo. El ``last_updated`` del consumo de
+    # casa (magnitud que se mueve a cada sondeo) es la señal real de
+    # vida: con él fresco, un SOC plano es un dato REAL y no un
+    # datalogger caído (falso «SOC congelado» del 1-dic 18:00→01:20).
+    heartbeat_ts: datetime | None = None
 
 
 class GestorValidacion:
@@ -291,4 +298,5 @@ class CoordinadorTelemetria(DataUpdateCoordinator[TelemetriaInversor]):
             temperatura_bateria=_valor(CONF_ENTITY_ID_TEMP_BATERIA),
             ts_actualizacion=datetime.now(tz=UTC),
             soc_ts=_ts_entidad(CONF_ENTITY_ID_SOC_BATERIA),
+            heartbeat_ts=_ts_entidad(CONF_ENTITY_ID_CONSUMO_CASA),
         )

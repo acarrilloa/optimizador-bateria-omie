@@ -972,6 +972,75 @@ class TestRespaldoDesviacion0151:
         recalc.assert_not_awaited()
 
 
+class TestHeartbeatSocPlano01610:
+    """0.16.10: batería descansando en su suelo — SOC plano (20 %)
+    con ``soc_ts`` clavado horas pero el pipeline vivo (heartbeat del
+    consumo de casa fresco): el dato es REAL. Sin falso «SOC
+    congelado» (64 avisos del 1-dic 18:00→01:20) y el replan de
+    desviación actúa. Con TODO muerto se conserva el bloqueo."""
+
+    def _coordinador_soc_plano(self, coordinador, coordinador_telemetria,
+                                previsto, soc, soc_ts, heartbeat_ts):
+        hoy = datetime.now().astimezone().date()
+        plan = SimpleNamespace(
+            tramos=[_tramo_plan(i, ACCION_MANTENER) for i in range(96)]
+        )
+        for t in plan.tramos:
+            t.soc_previsto_pct = previsto
+        coordinador._plan = plan
+        coordinador._prediccion_hoy = _prediccion(hoy)
+        coordinador_telemetria.data = SimpleNamespace(
+            soc=soc, consumo_casa=300.0, produccion_fv=0.0,
+            soc_ts=soc_ts, heartbeat_ts=heartbeat_ts,
+        )
+
+    @pytest.mark.asyncio
+    async def test_soc_plano_con_heartbeat_vivo_replanifica(
+        self, coordinador, coordinador_telemetria, caplog
+    ):
+        """SOC 20 % clavado 5 h (llegó al suelo) pero el consumo se
+        mueve cada 15 s: dato real → replan y ningún aviso."""
+        with patch.object(
+            coordinador, "async_recalcular", AsyncMock()
+        ) as recalc, _fijar_reloj(9 * 60), caplog.at_level(logging.WARNING):
+            base = datetime.now().astimezone().replace(
+                hour=9, minute=0, second=0, microsecond=0
+            )
+            self._coordinador_soc_plano(
+                coordinador, coordinador_telemetria,
+                previsto=95.0, soc=20.0,
+                soc_ts=base - timedelta(hours=5),
+                heartbeat_ts=base - timedelta(seconds=30),
+            )
+            await coordinador._async_check_cobertura()
+
+        recalc.assert_awaited_once_with("desviacion_soc")
+        assert "SOC congelado" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_datalogger_caido_heartbeat_tambien_muerto(
+        self, coordinador, coordinador_telemetria, caplog
+    ):
+        """Todo el pipeline muerto: aviso audible y replan bloqueado
+        (comportamiento 0.16.4/0.16.6 intacto)."""
+        with patch.object(
+            coordinador, "async_recalcular", AsyncMock()
+        ) as recalc, _fijar_reloj(9 * 60), caplog.at_level(logging.WARNING):
+            base = datetime.now().astimezone().replace(
+                hour=9, minute=0, second=0, microsecond=0
+            )
+            self._coordinador_soc_plano(
+                coordinador, coordinador_telemetria,
+                previsto=95.0, soc=20.0,
+                soc_ts=base - timedelta(hours=5),
+                heartbeat_ts=base - timedelta(hours=5),
+            )
+            await coordinador._async_check_cobertura()
+
+        recalc.assert_not_awaited()
+        assert "SOC congelado" in caplog.text
+
+
 class TestEntityIdAvisos:
     """D-F6: los avisos citan el entity_id real, sin prefijos fixes."""
 

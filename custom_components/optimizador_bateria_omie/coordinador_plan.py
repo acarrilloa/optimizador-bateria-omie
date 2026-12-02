@@ -7,7 +7,7 @@ compromiso, D-F5.3.1), al togglear ``festivo_hoy``, por desviación de
 SOC y con el servicio ``regenerate_plan``. **Nunca escribe en el
 inversor.**
 """
-# versión 0.16.6
+# versión 0.16.10
 
 import logging
 from collections.abc import Callable
@@ -299,14 +299,26 @@ class CoordinadorPlan:
         # datalogger lento (16-26 min entre sondeos) el umbral de aviso
         # (15 min) bloqueaba casi siempre y el plan caducaba durante
         # horas. Al llegar dato fresco, listener o respaldo replanifican.
+        # 0.16.10 — HA no reescribe un estado idéntico: una batería en
+        # su suelo deja el SOC plano y ``soc_ts`` clavado HORAS aunque
+        # el datalogger sondee cada 15 s (falsos «SOC congelado» del
+        # 1-dic 18:00→01:20, 64 avisos con el pipeline vivo). La
+        # frescura se mide con el heartbeat (last_updated del consumo
+        # de casa, que se mueve a cada sondeo): fresco + SOC plano =
+        # dato REAL, no datalogger caído. Sin heartbeat configurado se
+        # conserva el comportamiento anterior (solo ``soc_ts``).
         soc_viejo = False
         soc_ts = getattr(telemetria, "soc_ts", None)
-        if soc_ts is not None:
-            edad = (ahora - telemetria.soc_ts).total_seconds()
+        heartbeat_ts = getattr(telemetria, "heartbeat_ts", None)
+        ts_datos = max(
+            t for t in (soc_ts, heartbeat_ts) if t is not None
+        ) if (soc_ts is not None or heartbeat_ts is not None) else None
+        if ts_datos is not None:
+            edad = (ahora - ts_datos).total_seconds()
             if edad > SOC_CONGELADO_AVISO_S:
                 _LOGGER.warning(
                     "SOC congelado desde hace %.0f min (%.1f %% sin "
-                    "actualizaciones de la entidad): los datos del "
+                    "señal de vida en las entidades): los datos del "
                     "plan pueden ser ficticios (¿datalogger caído?)",
                     edad / 60,
                     telemetria.soc,
