@@ -1847,6 +1847,8 @@ class _Reloj0930:
     def now(tz=None):
         return datetime(2026, 11, 27, 9, 30).astimezone()
 
+    fromisoformat = staticmethod(datetime.fromisoformat)
+
 
 class TestTablaEquivalente0163:
     """0.16.3: replans que solo adelantan hora_inicio no queman cuota.
@@ -2432,3 +2434,65 @@ class TestPisadaExterna0168:
             )
         assert resultado == "fallback"
         assert executor.estado == "fallback_bloqueado"
+
+
+class TestFinDia2355_0169:
+    """0.16.9: el firmware clampa hora_fin a la rejilla de 5 min
+    (2359 → 2355, verificado en vivo el 1-dic: WARNING «aplicada
+    251=2359, leída 251=2355»). Un run que acaba a fin de día debe
+    escribir 23:55: con 23:59 el verify fallaba SIEMPRE y el control
+    caía a fallback a la tercera (1-dic 20:45 y 00:00)."""
+
+    @pytest.fixture(autouse=True)
+    def _reloj_fijo(self):
+        with patch(
+            "custom_components.optimizador_bateria_omie.executor.datetime",
+            _Reloj0930,
+        ):
+            yield
+
+    def _direcciones(self, mapa) -> list[int]:
+        return [
+            mapa.direccion("estandar", f"tou_{campo}_{i}", "control")
+            for campo in ("hora", "potencia", "vstop", "soc_stop", "flag")
+            for i in range(1, 7)
+        ]
+
+    @pytest.mark.asyncio
+    async def test_run_fin_de_dia_escribe_2355(
+        self, hass, mapa, escritor
+    ):
+        """Tramo 95 (23:45): 96×15 = 1440 no es representable — el
+        fin del segmento se escribe 23:55 y el verify pasa."""
+        tramo = PlanTramo(
+            fecha=HOY, tramo=95, hora="23:45",
+            accion=ACCION_CARGA_RED, potencia_bateria_w=-4000.0,
+            potencia_carga_red_w=2450.0, potencia_venta_red_w=0.0,
+            soc_previsto_pct=50.0,
+            precio_referencia_eur_kwh=0.08, ahorro_tramo_eur=0.0,
+        )
+        executor = _executor(
+            hass, mapa, escritor, tramo,
+            entry_data={"actuador_tou": True, "modo_activacion": "completo"},
+        )
+        executor.coordinador_plan.plan = SimpleNamespace(tramos=[tramo])
+        executor._control_activo = True
+
+        await executor.async_aplicar_tramo("test")
+
+        d = self._direcciones(mapa)
+        assert escritor._leidos[d[0]] == 2345  # hora_1
+        assert escritor._leidos[d[1]] == 2355  # hora_2: fin de día
+        assert executor._fallos_consecutivos == 0
+
+    def test_hasta_manual_se_ajusta_a_rejilla(self, hass, mapa, escritor):
+        """Ventana manual [ahora, 23:59]: misma rejilla de 5 min."""
+        tramo = _tramo(ACCION_CARGA_RED)
+        executor = _executor(hass, mapa, escritor, tramo)
+
+        segmento = executor._segmento_tou(
+            tramo, hasta_manual="2026-11-27T23:59"
+        )
+
+        assert segmento is not None
+        assert segmento["hora_fin"] == 2355

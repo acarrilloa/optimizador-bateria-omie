@@ -22,7 +22,7 @@ jitter de Solarman ya no derriba el estado); las escrituras se cortan
 desde la PRIMERA observación y el fallback solo llega tras 600 s de
 caída continuada con carga activa.
 """
-# versión 0.16.8
+# versión 0.16.9
 
 import asyncio
 import logging
@@ -822,8 +822,10 @@ class EjecutorControl:
         máxima del run: la corriente fina la modula el 230/211 en cada
         tramo, la tabla solo delimita la ventana). En modo manual la
         ventana es [ahora, hasta]. Fuera de medianoche: el fin se
-        recorta a 23:59 (HHMM no admite 2400 y un cruce de día en un
-        solo Programa 1 es ambiguo).
+        recorta a 23:55 (HHMM no admite 2400, un cruce de día en un
+        solo Programa 1 es ambiguo y el firmware clampa hora_fin a la
+        rejilla de 5 min — 2359 se lee 2355 y el verify fallaría
+        SIEMPRE; incidentes del 1-dic 20:45 y 00:00).
 
         0.16.2: en ToU (248=1) la tabla vacía NO autoconsume — la
         batería flota y la casa importa aunque el plan diga
@@ -859,7 +861,10 @@ class EjecutorControl:
             ahora = datetime.now().astimezone()
             final = datetime.fromisoformat(hasta_manual)
             hora_inicio = ahora.hour * 100 + ahora.minute
-            hora_fin = final.hour * 100 + final.minute
+            # 0.16.9: rejilla de 5 min del firmware en hora_fin
+            fin_hm = final.hour * 60 + final.minute
+            fin_hm -= fin_hm % 5
+            hora_fin = (fin_hm // 60) * 100 + (fin_hm % 60)
             if es_carga:
                 potencia = tramo.potencia_carga_red_w
             elif tramo.accion == ACCION_VENTA_RED:
@@ -907,7 +912,10 @@ class EjecutorControl:
                 run = tramos[atras : adelante + 1]
         primer_hhmm = run[0].hora.split(":")
         final_idx = run[-1].tramo
-        fin_min = min(final_idx * 15 + 15, 1439)  # no cruza medianoche
+        # 0.16.9: 1440 no es representable y el firmware clampa
+        # hora_fin a la rejilla de 5 min (2359 → 2355, verificado en
+        # vivo el 1-dic): fin de día en 23:55 para que el verify pase.
+        fin_min = min(final_idx * 15 + 15, 1435)  # no cruza medianoche
         if es_carga:
             potencias = [t.potencia_carga_red_w for t in run]
             potencia = max(potencias)
