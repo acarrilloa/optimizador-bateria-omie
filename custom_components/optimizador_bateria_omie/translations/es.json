@@ -63,6 +63,8 @@
           "actuador_tou": "Actuador ToU (tabla del Programa 1)",
           "soc_stop_carga_default": "SOC-stop del segmento de carga (%; vacío = SOC máximo)",
           "max_tablas_tou_hora": "Máximo de escrituras de tabla ToU por hora",
+          "soc_objetivo_madrugada": "Carga garantizada: SOC objetivo al amanecer (0 = desactivada; se modula con el pronóstico de la mañana)",
+          "fin_ventana_madrugada_h": "Carga garantizada: hora de fin de la ventana de madrugada (h)",
           "descarga_minima_backup_a": "Descarga mínima de respaldo durante carga (A; 0 = receta D1)",
           "margen_cobertura_wh": "Margen de cobertura de batería (Wh; vacío = 20 % de la capacidad)",
           "factor_ritmo_descarga": "Factor de ritmo de consumo para replanificar (×)",
@@ -130,6 +132,8 @@
           "actuador_tou": "Actuador ToU (tabla del Programa 1)",
           "soc_stop_carga_default": "SOC-stop del segmento de carga (%; vacío = SOC máximo)",
           "max_tablas_tou_hora": "Máximo de escrituras de tabla ToU por hora",
+          "soc_objetivo_madrugada": "Carga garantizada: SOC objetivo al amanecer (0 = desactivada; se modula con el pronóstico de la mañana)",
+          "fin_ventana_madrugada_h": "Carga garantizada: hora de fin de la ventana de madrugada (h)",
           "descarga_minima_backup_a": "Descarga mínima de respaldo durante carga (A; 0 = receta D1)",
           "margen_cobertura_wh": "Margen de cobertura de batería (Wh; vacío = 20 % de la capacidad)",
           "factor_ritmo_descarga": "Factor de ritmo de consumo para replanificar (×)"

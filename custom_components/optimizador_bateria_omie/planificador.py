@@ -12,6 +12,17 @@ máximo futuro``; nunca en el mismo tramo que una carga desde red
 (0.11.1) —, (4) mantener. Precio ≤ 0 → carga desde red hasta
 ``soc_max`` (D9).
 
+0.17.0 — **carga garantizada al amanecer**: regla preferente antes
+del arbitraje. En la ventana de madrugada (00:00 a
+``fin_ventana_madrugada_h``), con ``precio_max_compra`` como tapa
+dura, carga a máxima potencia desde el inicio de la ventana hasta el
+SOC objetivo **efectivo**: ``min(soc_objetivo_madrugada, soc_min +
+déficit previsto 08:00-14:00 + margen de cobertura)`` — el objetivo se
+modula con el pronóstico de la mañana (día suave → menos carga; día
+frío con aerotermia → hasta el tope). Para HOY la regla solo aplica a
+tramos futuros de una madrugada en curso (plan construido de
+madrugada); para MAÑANA aplica a la ventana completa.
+
 ``precio_max_compra`` y ``precio_min_venta`` son **guardarraíles de
 seguridad absolutos** (0.11.0), no criterios de negocio: si el cap de
 compra dispara, el día entero es demasiado caro para cargar aunque el
@@ -24,17 +35,19 @@ red: ``min(potencia_max_carga, potencia_contratada − consumo − margen)``,
 nunca negativa. Sin precios → ``sin_precios``; perfil insuficiente →
 plan trivial de solo-autoconsumo (D18). Nada se inventa.
 """
-# versión 0.11.1
+# versión 0.17.0
 
 import logging
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from statistics import median
 
 from custom_components.optimizador_bateria_omie.const import (
     CONF_CAPACIDAD_BATERIA_KWH,
     CONF_EFICIENCIA_ROUND_TRIP,
+    CONF_FIN_VENTANA_MADRUGADA_H,
     CONF_MARGEN_ARBITRAJE,
+    CONF_MARGEN_COBERTURA_WH,
     CONF_MARGEN_POTENCIA,
     CONF_PERMITIR_CARGA_RED,
     CONF_PERMITIR_VENTA_RED,
@@ -45,9 +58,12 @@ from custom_components.optimizador_bateria_omie.const import (
     CONF_PRECIO_MIN_VENTA,
     CONF_SOC_MAX,
     CONF_SOC_MIN,
+    CONF_SOC_OBJETIVO_MADRUGADA,
     DEFAULT_CAPACIDAD_BATERIA_KWH,
     DEFAULT_EFICIENCIA_ROUND_TRIP,
+    DEFAULT_FIN_VENTANA_MADRUGADA_H,
     DEFAULT_MARGEN_ARBITRAJE,
+    DEFAULT_MARGEN_COBERTURA_WH,
     DEFAULT_MARGEN_POTENCIA,
     DEFAULT_PERMITIR_CARGA_RED,
     DEFAULT_PERMITIR_VENTA_RED,
@@ -58,6 +74,9 @@ from custom_components.optimizador_bateria_omie.const import (
     DEFAULT_PRECIO_MIN_VENTA,
     DEFAULT_SOC_MAX,
     DEFAULT_SOC_MIN,
+    DEFAULT_SOC_OBJETIVO_MADRUGADA,
+    HISTERESIS_MADRUGADA_PCT,
+    HORA_FIN_MODULACION_MADRUGADA,
 )
 from custom_components.optimizador_bateria_omie.predictor_consumo import (
     TRAMOS_POR_DIA,
@@ -97,6 +116,10 @@ class ParametrosPlanner:
     margen_potencia: float = DEFAULT_MARGEN_POTENCIA
     eficiencia_round_trip: float = DEFAULT_EFICIENCIA_ROUND_TRIP
     capacidad_bateria_kwh: float = DEFAULT_CAPACIDAD_BATERIA_KWH
+    # 0.17.0 — carga garantizada al amanecer
+    soc_objetivo_madrugada: float = DEFAULT_SOC_OBJETIVO_MADRUGADA
+    fin_ventana_madrugada_h: int = DEFAULT_FIN_VENTANA_MADRUGADA_H
+    margen_cobertura_wh: float | None = DEFAULT_MARGEN_COBERTURA_WH
 
     @classmethod
     def desde_entry(cls, entry) -> "ParametrosPlanner":
@@ -138,6 +161,17 @@ class ParametrosPlanner:
             capacidad_bateria_kwh=data.get(
                 CONF_CAPACIDAD_BATERIA_KWH, DEFAULT_CAPACIDAD_BATERIA_KWH
             ),
+            soc_objetivo_madrugada=float(data.get(
+                CONF_SOC_OBJETIVO_MADRUGADA,
+                DEFAULT_SOC_OBJETIVO_MADRUGADA,
+            )),
+            fin_ventana_madrugada_h=int(data.get(
+                CONF_FIN_VENTANA_MADRUGADA_H,
+                DEFAULT_FIN_VENTANA_MADRUGADA_H,
+            )),
+            margen_cobertura_wh=data.get(
+                CONF_MARGEN_COBERTURA_WH, DEFAULT_MARGEN_COBERTURA_WH
+            ),
         )
 
 
@@ -174,6 +208,41 @@ class Plan:
 def _mediana(precios: list[float]) -> float:
     """Mediana de los precios de un día (contexto de barato/caro)."""
     return median(precios) if precios else 0.0
+
+
+def soc_objetivo_madrugada_efectivo(
+    p: ParametrosPlanner, prediccion: PrediccionDia
+) -> float | None:
+    """0.17.0: SOC objetivo al fin de la ventana de madrugada.
+
+    ``min(soc_objetivo_madrugada, soc_min + déficit previsto
+    08:00-14:00 + margen de cobertura)``: el tope es la preferencia del
+    usuario y la necesidad de la mañana (consumo − FV previsto, en
+    tramos con déficit) modula hacia abajo — día suave y soleado →
+    menos carga; día frío con aerotermia → hasta el tope. ``None`` si
+    la garantía está desactivada (objetivo 0 o ventana 0).
+    """
+    if p.soc_objetivo_madrugada <= 0 or p.fin_ventana_madrugada_h <= 0:
+        return None
+    inicio = min(p.fin_ventana_madrugada_h * 4, TRAMOS_POR_DIA)
+    fin = min(HORA_FIN_MODULACION_MADRUGADA * 4, TRAMOS_POR_DIA)
+    capacidad_wh = p.capacidad_bateria_kwh * 1000.0
+    necesidad_wh = 0.0
+    for i in range(inicio, fin):
+        c = prediccion.consumo[i]
+        f = prediccion.fv[i] if prediccion.fv else None
+        consumo = c.p50 if c is not None else 0.0
+        fv = f.p50 if f is not None else 0.0
+        if consumo - fv > 0:
+            necesidad_wh += (consumo - fv) * DELTA_T_H
+    margen = p.margen_cobertura_wh
+    if margen is None:
+        margen = 0.2 * p.capacidad_bateria_kwh * 1000.0
+    objetivo_necesidad = (
+        p.soc_min
+        + 100.0 * (necesidad_wh + float(margen)) / capacidad_wh
+    )
+    return min(p.soc_objetivo_madrugada, objetivo_necesidad)
 
 
 class PlanificadorGreedy:
@@ -290,8 +359,17 @@ class PlanificadorGreedy:
         soc = float(soc_actual)
         precio_compra_ciclo: float | None = None  # mínimo de CARGA_RED
         tramo_global = 0
+        # 0.17.0 — para HOY la garantía solo aplica a tramos futuros
+        # de una madrugada en curso (plan construido de madrugada);
+        # una fecha HOY distinta de la real (tests) no la activa
+        ahora = datetime.now().astimezone()
+        hoy_real = ahora.date()
+        tramo_actual_hoy = ahora.hour * 4 + ahora.minute // 15
         for fecha_dia, precios, prediccion, es_hoy in dias:
             mediana_dia = _mediana(precios)
+            objetivo_madrugada = soc_objetivo_madrugada_efectivo(
+                self.p, prediccion
+            )
             for tramo in range(len(precios)):
                 tramo_global += 1
                 precio = precios[tramo]
@@ -326,6 +404,46 @@ class PlanificadorGreedy:
                     )
                     accion = (
                         ACCION_AUTOCONSUMO if carga_auto > 0 else accion
+                    )
+
+                # (1.5) 0.17.0 — carga garantizada al amanecer: regla
+                # preferente (por delante del filtro de mediana), solo
+                # en la ventana de madrugada y con la tapa dura de
+                # precio. Cronológica desde el inicio de la ventana:
+                # arranque temprano y margen máximo de completitud.
+                # Mantiene el piso hasta el fin de la ventana (el
+                # AUTOCONSUMO nocturno roe el SOC) con histéresis del
+                # 2 %: sin ella re-cargaría en cada paso de descarga.
+                # Durante el tramo de carga la casa sale de red: la
+                # batería no puede cargar y descargar a la vez (la
+                # descarga simultánea del (1) es ficción del balance).
+                if (
+                    objetivo_madrugada is not None
+                    and self.p.permitir_carga_red
+                    and carga_red == 0
+                    and tramo < self.p.fin_ventana_madrugada_h * 4
+                    and (
+                        not es_hoy
+                        or (
+                            fecha_dia == hoy_real
+                            and tramo >= tramo_actual_hoy
+                        )
+                    )
+                    and precio <= self.p.precio_max_compra
+                    and soc
+                    < objetivo_madrugada - HISTERESIS_MADRUGADA_PCT
+                ):
+                    descarga_auto = 0.0
+                    carga_red = max(
+                        0.0,
+                        min(
+                            self._potencia_carga_red_max(consumo),
+                            self._room_carga_w(soc),
+                        ),
+                    )
+                    accion = (
+                        ACCION_CARGA_RED if carga_red > 0
+                        else ACCION_MANTENER
                     )
 
                 # (2/3) Arbitraje (no en plan trivial de autoconsumo)

@@ -89,6 +89,19 @@ CONF_ENTITY_ID_CLIMA = "entity_id_clima"  # weather.* AEMET (F5-U5)
 CONF_ENTITY_ID_TEMP_HISTORICO = "entity_id_temp_historico"  # sensor temps (F5-U5)
 CONF_ENTITY_ID_PREVISION_FV_MANANA = "entity_id_prevision_fv_manana"
 
+# 0.17.0 — carga garantizada al amanecer: SOC objetivo al fin de la
+# ventana de madrugada, modulado por el déficit previsto de la mañana
+# (08:00-14:00, HORA_FIN_MODULACION_MADRUGADA). 0 = desactivado.
+CONF_SOC_OBJETIVO_MADRUGADA = "soc_objetivo_madrugada"
+CONF_FIN_VENTANA_MADRUGADA_H = "fin_ventana_madrugada_h"
+DEFAULT_SOC_OBJETIVO_MADRUGADA = 95
+DEFAULT_FIN_VENTANA_MADRUGADA_H = 8
+HORA_FIN_MODULACION_MADRUGADA = 14
+# Histéresis del mantenimiento del piso: el AUTOCONSUMO nocturno roe
+# ~0,5 %/tramo el SOC; sin holgura, la garantía re-cargaría en cada
+# paso de descarga (oscilación carga/descarga con pérdida de η)
+HISTERESIS_MADRUGADA_PCT = 2.0
+
 DEFAULT_VENTANA_HISTORICO = 28
 # Evento de disponibilidad de telemetría (0.11.2): data = {disponible, motivo}
 EVENT_SIN_TELEMETRIA = f"{DOMAIN}_sin_telemetria"

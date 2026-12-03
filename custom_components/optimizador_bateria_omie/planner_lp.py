@@ -29,11 +29,17 @@ Modelo por tramo:
 Selección en caliente (D-F5.2): ``entry.data["algoritmo_planificador"]``
 = ``greedy`` | ``lp``; si el LP falla, el ``CoordinadorPlan`` recurre
 al greedy — nunca se queda sin plan.
+
+0.17.0 — **carga garantizada al amanecer**: restricción ``soc >=
+soc_objetivo_madrugada_efectivo`` al fin de la ventana de madrugada de
+cada día del horizonte (mismo objetivo modulado que el greedy). El LP
+elige los tramos más baratos que cumplen la garantía.
 """
-# versión 0.15.4
+# versión 0.17.0
 
 import logging
 import math
+from datetime import datetime
 
 import pulp
 
@@ -49,6 +55,7 @@ from custom_components.optimizador_bateria_omie.planificador import (
     ParametrosPlanner,
     Plan,
     PlanTramo,
+    soc_objetivo_madrugada_efectivo,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -212,6 +219,37 @@ class PlanificadorLP:
                 == soc[g]
                 + (eta_c * cargabat[g] - descargabat[g] / eta_c) * k_soc
             ), f"soc_{g}"
+
+        # 0.17.0 — carga garantizada al amanecer: SOC >= objetivo
+        # efectivo al fin de la ventana de madrugada de cada día del
+        # horizonte. Para HOY solo si el fin de ventana está en el
+        # futuro (plan construido de madrugada); para MAÑANA siempre.
+        # El solver reparte la carga en los tramos más baratos que
+        # cumplen la garantía (contraste con el greedy: cronológico
+        # desde el inicio de la ventana, margen máximo de completitud).
+        ahora = datetime.now().astimezone()
+        offsets = [0]
+        for _, precios_dia, _ in dias:
+            offsets.append(offsets[-1] + len(precios_dia))
+        for d, (fecha_dia, precios_dia, prediccion_dia) in enumerate(dias):
+            objetivo = soc_objetivo_madrugada_efectivo(
+                self.p, prediccion_dia
+            )
+            if objetivo is None:
+                continue
+            fin_tramo = min(
+                self.p.fin_ventana_madrugada_h * 4, len(precios_dia)
+            )
+            if fin_tramo <= 0:
+                continue
+            if d == 0 and (
+                fecha_dia != ahora.date()
+                or fin_tramo <= ahora.hour * 4 + ahora.minute // 15
+            ):
+                continue
+            problema += (
+                soc[offsets[d] + fin_tramo] >= objetivo
+            ), f"madrugada_{d}"
 
         # Objetivo: coste neto del horizonte (§5.6: compra = venta) con
         # VALOR RESIDUAL de la SOC final (0.15.2): sin él, el LP

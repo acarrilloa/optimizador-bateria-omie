@@ -266,3 +266,47 @@ class TestRealismoFisico0152:
         # vierte a 0,13 (residual η·0,30 ≈ 0,28 > 0,13 de venta)
         final = plan.tramos[-1].soc_previsto_pct
         assert final > 30.0
+
+
+class TestCargaGarantizadaLP0170:
+    """0.17.0 — restricción ``soc >= objetivo`` al fin de la ventana
+    de madrugada: el LP carga aunque no haya arbitraje, repartiendo
+    en los tramos más baratos que cumplen la garantía."""
+
+    def test_lp_carga_para_cumplir_objetivo(self):
+        """Precios constantes (sin arbitraje posible): el LP solo
+        carga porque la garantía lo exige, y al fin de la ventana el
+        SOC previsto cumple el objetivo modulado."""
+        precios = [0.20] * 96
+        plan = _lp(
+            soc_min=20.0, margen_cobertura_wh=1250.0
+        ).planificar(
+            HOY, list(precios), list(precios), _prediccion(),
+            _prediccion(fecha=MANANA), 20.0,
+        )
+        assert plan.estado == ESTADO_OK
+        cargas = [
+            t for t in plan.tramos
+            if t.fecha == MANANA and t.accion == ACCION_CARGA_RED
+        ]
+        assert cargas, "la garantía obliga a cargar sin arbitraje"
+        # Objetivo = 20 + (1800 + 1250)/15360×100 ≈ 39.9 %
+        fin_ventana = next(
+            t for t in plan.tramos
+            if t.fecha == MANANA and t.tramo == 31  # 07:45
+        )
+        assert fin_ventana.soc_previsto_pct >= 38.9
+
+    def test_lp_sin_objetivo_no_carga_sin_arbitraje(self):
+        """Con la garantía desactivada y precios constantes: nada de
+        carga (contraste del test anterior)."""
+        precios = [0.20] * 96
+        plan = _lp(soc_objetivo_madrugada=0).planificar(
+            HOY, list(precios), list(precios), _prediccion(),
+            _prediccion(fecha=MANANA), 20.0,
+        )
+        assert plan.estado == ESTADO_OK
+        assert not [
+            t for t in plan.tramos
+            if t.fecha == MANANA and t.accion == ACCION_CARGA_RED
+        ]

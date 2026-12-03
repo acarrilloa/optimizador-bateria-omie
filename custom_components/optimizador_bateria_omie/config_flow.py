@@ -1,5 +1,5 @@
 """Flujo de configuración para la integración Optimizador Batería OMIE."""
-# versión 0.16.11
+# versión 0.17.0
 
 from typing import Any
 
@@ -36,6 +36,7 @@ from custom_components.optimizador_bateria_omie.const import (
     CONF_ENTITY_IDS_FALLO,
     CONF_FACTOR_RITMO,
     CONF_FESTIVOS_LOCALES,
+    CONF_FIN_VENTANA_MADRUGADA_H,
     CONF_IMPUESTO_ELECTRICO_PCT,
     CONF_INTERVALO_TELEMETRIA,
     CONF_IP,
@@ -61,6 +62,7 @@ from custom_components.optimizador_bateria_omie.const import (
     CONF_SERIE,
     CONF_SOC_MAX,
     CONF_SOC_MIN,
+    CONF_SOC_OBJETIVO_MADRUGADA,
     CONF_SOC_RECUPERACION,
     CONF_SOC_STOP_CARGA_DEFAULT,
     CONF_TELEMETRY_SOURCE,
@@ -85,6 +87,7 @@ from custom_components.optimizador_bateria_omie.const import (
     DEFAULT_ENTITY_ID_PREVISION_FV_HOY,
     DEFAULT_ENTITY_ID_PREVISION_FV_MANANA,
     DEFAULT_FACTOR_RITMO,
+    DEFAULT_FIN_VENTANA_MADRUGADA_H,
     DEFAULT_FUENTE_PRIORITARIA,
     DEFAULT_IMPUESTO_ELECTRICO_PCT,
     DEFAULT_INTERVALO_TELEMETRIA,
@@ -110,6 +113,7 @@ from custom_components.optimizador_bateria_omie.const import (
     DEFAULT_SERIE,
     DEFAULT_SOC_MAX,
     DEFAULT_SOC_MIN,
+    DEFAULT_SOC_OBJETIVO_MADRUGADA,
     DEFAULT_SOC_RECUPERACION,
     DEFAULT_USAR_CACHE,
     DEFAULT_VENTANA_HISTORICO,
@@ -229,6 +233,17 @@ CONFIG_SCHEMA = vol.Schema(
         vol.Optional(
             CONF_MAX_TABLAS_TOU_HORA, default=DEFAULT_MAX_TABLAS_TOU_HORA
         ): vol.All(vol.Coerce(int), vol.Range(min=1, max=12)),
+        # 0.17.0: carga garantizada al amanecer — SOC objetivo al fin
+        # de la ventana de madrugada (0 = desactivada), modulado por el
+        # déficit previsto 08:00-14:00, y hora de fin de la ventana
+        vol.Optional(
+            CONF_SOC_OBJETIVO_MADRUGADA,
+            default=DEFAULT_SOC_OBJETIVO_MADRUGADA,
+        ): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
+        vol.Optional(
+            CONF_FIN_VENTANA_MADRUGADA_H,
+            default=DEFAULT_FIN_VENTANA_MADRUGADA_H,
+        ): vol.All(vol.Coerce(int), vol.Range(min=0, max=12)),
         # 0.16.1: volt-stop de los puntos ToU (D2) — 0 = default 4900;
         # probar 5350 si la carga se techa en el 70 %
         vol.Optional(CONF_TOU_VSTOP_V, default=0): vol.All(

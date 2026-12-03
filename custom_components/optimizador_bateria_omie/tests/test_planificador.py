@@ -4,8 +4,8 @@ Función pura: sin mocks de HA, solo datos. Seed fijo no necesario
 (no hay aleatoriedad).
 """
 
-from datetime import date, timedelta
-from unittest.mock import MagicMock
+from datetime import date, datetime, timedelta
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -420,3 +420,114 @@ class TestAhorro:
         # Defaults para las claves ausentes
         assert params.soc_min == 15.0
         assert params.capacidad_bateria_kwh == 15.36
+
+
+class TestCargaGarantizada0170:
+    """0.17.0 — carga garantizada al amanecer, modulada por el
+    pronóstico de la mañana (déficit 08:00-14:00 + margen de
+    cobertura). Incidente del 3-dic: carga 03:30-05:15 (solo el valle
+    profundo bajo la mediana) y batería al 64 % al alba."""
+
+    @staticmethod
+    def _tramos_de(plan, fecha, accion=ACCION_CARGA_RED):
+        return [
+            t for t in plan.tramos
+            if t.fecha == fecha and t.accion == accion
+        ]
+
+    def test_manana_carga_desde_medianoche_sobre_mediana(self):
+        """Precios constantes (precio == mediana: el arbitraje NO
+        carga) y mañana con déficit matinal: la garantía sí carga
+        desde las 00:00 hasta el objetivo modulado."""
+        plan = _planificador(
+            soc_min=20.0, margen_cobertura_wh=1250.0
+        ).planificar(
+            HOY, _precios_constantes(0.25), _precios_constantes(0.25),
+            _prediccion(), _prediccion(fecha=MANANA), 20.0,
+        )
+        cargas = self._tramos_de(plan, MANANA)
+        # objetivo = 20 + (1800 Wh de déficit + 1250 de margen)/15360
+        # ≈ 39.9 % → carga desde medianoche y mantiene el piso (con
+        # histéresis del 2 %) hasta el fin de la ventana
+        assert cargas, "la garantía carga aunque precio == mediana"
+        assert cargas[0].tramo == 0  # desde medianoche: temprano
+        assert all(t.tramo < 32 for t in cargas)  # dentro de la ventana
+        fin_ventana = next(
+            t for t in plan.tramos
+            if t.fecha == MANANA and t.tramo == 31  # 07:45
+        )
+        assert fin_ventana.soc_previsto_pct >= 37.8  # ≥ objetivo − 2
+        # HOY (fecha fija ≠ hoy real): la garantía no aplica
+        assert not self._tramos_de(plan, HOY)
+
+    def test_manana_fria_sube_al_tope(self):
+        """Consumo matinal alto (aerotermia 08:00-14:00): el objetivo
+        modulado supera el tope → carga hasta el 95 % dentro de la
+        ventana."""
+        consumo = [_percentiles(300.0)] * 96
+        for i in range(32, 56):  # 08:00-14:00
+            consumo[i] = _percentiles(2000.0)
+        prediccion_manana = PrediccionDia(
+            fecha=MANANA,
+            consumo=consumo,
+            fv=[_percentiles(0.0)] * 96,
+            fuente_fv="perfil",
+        )
+        plan = _planificador(
+            soc_min=20.0, margen_cobertura_wh=1250.0
+        ).planificar(
+            HOY, _precios_constantes(0.25), _precios_constantes(0.25),
+            _prediccion(), prediccion_manana, 20.0,
+        )
+        cargas = self._tramos_de(plan, MANANA)
+        assert cargas[0].tramo == 0
+        assert cargas[-1].tramo < 32  # dentro de la ventana (08:00)
+        assert max(
+            t.soc_previsto_pct
+            for t in plan.tramos if t.fecha == MANANA
+        ) >= 94.0  # llegó al tope
+
+    def test_desactivada_como_antes(self):
+        """soc_objetivo_madrugada = 0: sin garantía, el filtro de
+        mediana manda (precio == mediana → sin carga)."""
+        plan = _planificador(soc_objetivo_madrugada=0).planificar(
+            HOY, _precios_constantes(0.25), _precios_constantes(0.25),
+            _prediccion(), _prediccion(fecha=MANANA), 20.0,
+        )
+        assert not self._tramos_de(plan, MANANA)
+
+    def test_tapa_de_precio_suspende_garantia(self):
+        """precio > precio_max_compra: la garantía nunca compra cara."""
+        plan = _planificador(
+            margen_cobertura_wh=1250.0, precio_max_compra=0.2
+        ).planificar(
+            HOY, _precios_constantes(0.25), _precios_constantes(0.25),
+            _prediccion(), _prediccion(fecha=MANANA), 20.0,
+        )
+        assert not self._tramos_de(plan, MANANA)
+
+    def test_hoy_durante_madrugada_garantia_en_curso(self):
+        """Plan construido a las 03:00 de HOY (replan nocturno): la
+        garantía aplica a los tramos futuros de la madrugada en curso,
+        no a los pasados."""
+
+        class _Reloj0300:
+            @staticmethod
+            def now(tz=None):
+                return datetime(2026, 10, 21, 3, 0).astimezone()
+
+        with patch(
+            "custom_components.optimizador_bateria_omie.planificador"
+            ".datetime",
+            _Reloj0300,
+        ):
+            plan = _planificador(
+                soc_min=20.0, margen_cobertura_wh=1250.0
+            ).planificar(
+                HOY, _precios_constantes(0.25), None, _prediccion(),
+                None, 20.0,
+            )
+        cargas = self._tramos_de(plan, HOY)
+        assert cargas, "la madrugada en curso debe seguir cargando"
+        assert cargas[0].tramo == 12  # 03:00: tramo en curso
+        assert cargas[-1].tramo < 32
