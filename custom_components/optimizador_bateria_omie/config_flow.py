@@ -1,5 +1,5 @@
 """Flujo de configuración para la integración Optimizador Batería OMIE."""
-# versión 0.10.0
+# versión 0.16.11
 
 from typing import Any
 
@@ -224,9 +224,11 @@ CONFIG_SCHEMA = vol.Schema(
         vol.Optional(CONF_SOC_STOP_CARGA_DEFAULT): vol.All(
             vol.Coerce(int), vol.Range(min=10, max=100)
         ),
+        # 0.16.11: tope 12 — con las tormentas de pushes del datalogger
+        # el 6 del 0.16.3 se quedaba corto para afinar en caliente
         vol.Optional(
             CONF_MAX_TABLAS_TOU_HORA, default=DEFAULT_MAX_TABLAS_TOU_HORA
-        ): vol.All(vol.Coerce(int), vol.Range(min=1, max=6)),
+        ): vol.All(vol.Coerce(int), vol.Range(min=1, max=12)),
         # 0.16.1: volt-stop de los puntos ToU (D2) — 0 = default 4900;
         # probar 5350 si la carga se techa en el 70 %
         vol.Optional(CONF_TOU_VSTOP_V, default=0): vol.All(
