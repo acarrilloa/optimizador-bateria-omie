@@ -290,12 +290,13 @@ class TestCargaGarantizadaLP0170:
             if t.fecha == MANANA and t.accion == ACCION_CARGA_RED
         ]
         assert cargas, "la garantía obliga a cargar sin arbitraje"
-        # Objetivo = 20 + (1800 + 1250)/15360×100 ≈ 39.9 %
+        # 0.17.1: suelo del 50 % — la necesidad modulada (~39,9 %)
+        # queda por debajo; el LP cumple el suelo al fin de ventana
         fin_ventana = next(
             t for t in plan.tramos
             if t.fecha == MANANA and t.tramo == 31  # 07:45
         )
-        assert fin_ventana.soc_previsto_pct >= 38.9
+        assert fin_ventana.soc_previsto_pct >= 49  # ≥ suelo − 1
 
     def test_lp_sin_objetivo_no_carga_sin_arbitraje(self):
         """Con la garantía desactivada y precios constantes: nada de

@@ -446,9 +446,9 @@ class TestCargaGarantizada0170:
             _prediccion(), _prediccion(fecha=MANANA), 20.0,
         )
         cargas = self._tramos_de(plan, MANANA)
-        # objetivo = 20 + (1800 Wh de déficit + 1250 de margen)/15360
-        # ≈ 39.9 % → carga desde medianoche y mantiene el piso (con
-        # histéresis del 2 %) hasta el fin de la ventana
+        # 0.17.1: la necesidad modulada (~39,9 %) cae bajo el suelo
+        # del 50 % → objetivo efectivo 50: carga desde medianoche y
+        # mantiene el piso (histéresis 2 %) hasta el fin de la ventana
         assert cargas, "la garantía carga aunque precio == mediana"
         assert cargas[0].tramo == 0  # desde medianoche: temprano
         assert all(t.tramo < 32 for t in cargas)  # dentro de la ventana
@@ -456,7 +456,7 @@ class TestCargaGarantizada0170:
             t for t in plan.tramos
             if t.fecha == MANANA and t.tramo == 31  # 07:45
         )
-        assert fin_ventana.soc_previsto_pct >= 37.8  # ≥ objetivo − 2
+        assert fin_ventana.soc_previsto_pct >= 48  # ≥ objetivo − 2
         # HOY (fecha fija ≠ hoy real): la garantía no aplica
         assert not self._tramos_de(plan, HOY)
 

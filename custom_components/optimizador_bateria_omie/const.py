@@ -101,6 +101,11 @@ HORA_FIN_MODULACION_MADRUGADA = 14
 # ~0,5 %/tramo el SOC; sin holgura, la garantía re-cargaría en cada
 # paso de descarga (oscilación carga/descarga con pérdida de η)
 HISTERESIS_MADRUGADA_PCT = 2.0
+# 0.17.1 — suelo del objetivo modulado: con un forecast de consumo al
+# 67 % de error (incidente 4-dic: objetivo ~30-40 % y aerotermia real
+# a 2,6 kW), la modulación hacia abajo puede dejar la madrugada corta.
+# El suelo nunca supera al propio objetivo configurado.
+SUELO_OBJETIVO_MADRUGADA_PCT = 50.0
 
 DEFAULT_VENTANA_HISTORICO = 28
 # Evento de disponibilidad de telemetría (0.11.2): data = {disponible, motivo}

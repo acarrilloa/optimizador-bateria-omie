@@ -35,7 +35,7 @@ red: ``min(potencia_max_carga, potencia_contratada − consumo − margen)``,
 nunca negativa. Sin precios → ``sin_precios``; perfil insuficiente →
 plan trivial de solo-autoconsumo (D18). Nada se inventa.
 """
-# versión 0.17.0
+# versión 0.17.1
 
 import logging
 from dataclasses import dataclass, field
@@ -77,6 +77,7 @@ from custom_components.optimizador_bateria_omie.const import (
     DEFAULT_SOC_OBJETIVO_MADRUGADA,
     HISTERESIS_MADRUGADA_PCT,
     HORA_FIN_MODULACION_MADRUGADA,
+    SUELO_OBJETIVO_MADRUGADA_PCT,
 )
 from custom_components.optimizador_bateria_omie.predictor_consumo import (
     TRAMOS_POR_DIA,
@@ -219,8 +220,11 @@ def soc_objetivo_madrugada_efectivo(
     08:00-14:00 + margen de cobertura)``: el tope es la preferencia del
     usuario y la necesidad de la mañana (consumo − FV previsto, en
     tramos con déficit) modula hacia abajo — día suave y soleado →
-    menos carga; día frío con aerotermia → hasta el tope. ``None`` si
-    la garantía está desactivada (objetivo 0 o ventana 0).
+    menos carga; día frío con aerotermia → hasta el tope. 0.17.1 —
+    **suelo del 50 %** (nunca por encima del objetivo configurado):
+    con un forecast con grandes errores, la modulación hacia abajo
+    podía dejar la madrugada corta (incidente 4-dic). ``None`` si la
+    garantía está desactivada (objetivo 0 o ventana 0).
     """
     if p.soc_objetivo_madrugada <= 0 or p.fin_ventana_madrugada_h <= 0:
         return None
@@ -242,7 +246,12 @@ def soc_objetivo_madrugada_efectivo(
         p.soc_min
         + 100.0 * (necesidad_wh + float(margen)) / capacidad_wh
     )
-    return min(p.soc_objetivo_madrugada, objetivo_necesidad)
+    suelo = min(
+        SUELO_OBJETIVO_MADRUGADA_PCT, p.soc_objetivo_madrugada
+    )
+    return max(
+        min(p.soc_objetivo_madrugada, objetivo_necesidad), suelo
+    )
 
 
 class PlanificadorGreedy:
