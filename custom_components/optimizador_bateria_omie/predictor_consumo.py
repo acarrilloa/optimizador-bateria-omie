@@ -14,7 +14,7 @@ features del ML → esos días usa el perfil.
 Nunca se inventan valores: los tramos sin datos suficientes quedan a
 ``None`` (cascada D6) y el greedy los trata como 0 W con warning.
 """
-# versión 0.12.0
+# versión 0.17.2
 
 import json
 import logging
@@ -41,6 +41,7 @@ from custom_components.optimizador_bateria_omie.const import (
     TRAMOS_POR_DIA,
 )
 from custom_components.optimizador_bateria_omie.forecast_ml import (
+    MAPE_DIVISOR_MIN_W,
     DatasetML,
     ForecasterML,
     construir_dataset,
@@ -351,7 +352,9 @@ class PredictorConsumo:
             if p50 is None:
                 continue
             y = float(ejemplo.consumo_w)
-            errores += abs(y - float(p50)) / max(abs(y), 1.0)
+            errores += abs(y - float(p50)) / max(
+                abs(y), MAPE_DIVISOR_MIN_W
+            )
             n += 1
         if n == 0:
             return None

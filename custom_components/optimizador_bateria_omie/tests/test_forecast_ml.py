@@ -1,6 +1,7 @@
 """Tests del forecaster ML de consumo (F5)."""
 
 from datetime import UTC, date, datetime, timedelta
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -8,6 +9,7 @@ import pytest
 from custom_components.optimizador_bateria_omie.forecast_ml import (
     COLUMNAS,
     LAGS_DIAS,
+    MAPE_DIVISOR_MIN_W,
     DatasetML,
     ForecasterML,
     construir_dataset,
@@ -223,3 +225,66 @@ class TestForecasterML:
     def test_cargar_sin_fichero(self, tmp_path):
         ml = ForecasterML(ruta_modelo=tmp_path / "no_existe.joblib")
         assert ml.cargar() is False
+
+    def test_mape_tramos_bajos_no_explotan(self):
+        """0.17.2: el divisor de 1 W hacía que un fallo de 60 W sobre
+        50 W reales fuese un 120 % — con el suelo de 300 W el error de
+        los tramos nocturnos se mide contra la carga base."""
+        ml = ForecasterML()
+        ml.entrenar(self._dataset(dias=20))
+        # y = [50, 400], predicciones desviadas +60 W
+        x = np.zeros((2, len(COLUMNAS)))
+        ejemplos = [
+            construir_ejemplo(HOY, tramo, set(), {}) for tramo in (0, 1)
+        ]
+        dataset = DatasetML(
+            x=x, y=np.array([50.0, 400.0]), ejemplos=ejemplos
+        )
+        with patch.object(
+            ml, "predecir_array", return_value=np.array([110.0, 460.0])
+        ):
+            mape = ml.evaluar_mape(dataset)
+        # (60/300 + 60/400)/2 — antes habría sido (120 % + 15 %)/2
+        assert mape == pytest.approx(
+            (60 / MAPE_DIVISOR_MIN_W + 60 / 400.0) / 2 * 100
+        )
+
+    def test_estandarizacion_entrenamiento_y_prediccion(self):
+        """0.17.2: z-score por columna en entrenamiento y predicción
+        — las features en escalas dispares (lags W, armónicos ±1)
+        dejaban de regularizarse injustamente."""
+        dataset = self._dataset(dias=20)
+        ml = ForecasterML()
+        ml.entrenar(dataset)
+
+        assert ml._desv_columnas is not None
+        assert np.all(ml._desv_columnas > 0)
+        # Entrenar y predecir comparten la preparación: el ajuste del
+        # propio entrenamiento debe reproducir razonablemente y
+        residuo = np.abs(
+            ml.predecir_array(dataset.x) - np.asarray(dataset.y)
+        )
+        assert float(np.mean(residuo)) < 50.0  # patrón sintético fuerte
+
+    def test_cargar_modelo_viejo_se_descarta(self, tmp_path):
+        """Los modelos previos a la estandarización (sin ``desv``)
+        viven en el espacio sin estandarizar: se descartan y el
+        perfil cubre hasta el reentrenamiento diario."""
+        import pickle
+
+        ruta = tmp_path / "modelo_viejo.joblib"
+        ruta.write_bytes(
+            pickle.dumps(
+                {
+                    "pesos": np.ones(len(COLUMNAS) + 1),
+                    "medias": np.zeros(len(COLUMNAS)),
+                    "offset_p10": -10.0,
+                    "offset_p90": 10.0,
+                    "metricas": {"adoptado": True},
+                }
+            )
+        )
+        ml = ForecasterML(ruta_modelo=ruta)
+
+        assert ml.cargar() is False
+        assert ml.entrenado is False

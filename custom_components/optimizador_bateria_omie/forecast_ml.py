@@ -15,7 +15,7 @@ periodicidad diaria), ``dia_semana`` (sin/cos), ``es_festivo``,
 entidad) y ``consumo_mismo_tramo_{7,14,21,28}d`` (NaN si el histórico
 no llega).
 """
-# versión 0.12.2
+# versión 0.17.2
 
 import logging
 from dataclasses import dataclass
@@ -31,6 +31,14 @@ from custom_components.optimizador_bateria_omie.const import (
 _LOGGER = logging.getLogger(__name__)
 
 LAGS_DIAS = (7, 14, 21, 28)
+
+# 0.17.2 — suelo del divisor del MAPE: con ``max(|y|, 1 W)`` los
+# tramos de consumo bajo (noche: 50-300 W) disparaban el porcentaje
+# (un fallo de 60 W sobre 50 W reales era un 120 %) y la adopción
+# ML↔perfil se decidía con una regla rota (MAPE 67/123 %, 4-dic).
+# 300 W ≈ carga base típica de la casa: por debajo, el error se mide
+# contra la base y no contra casi-cero.
+MAPE_DIVISOR_MIN_W = 300.0
 
 # Orden fijo de columnas del dataset; los valores faltantes viajan
 # como NaN (el ridge los imputa con la media de columna del entrenar)
@@ -241,6 +249,7 @@ class ForecasterML:
         self._ruta_modelo = ruta_modelo
         self._pesos: np.ndarray | None = None
         self._medias_columnas: np.ndarray | None = None
+        self._desv_columnas: np.ndarray | None = None
         self._offset_p10 = 0.0
         self._offset_p90 = 0.0
         self.metricas: dict = {}
@@ -259,17 +268,20 @@ class ForecasterML:
 
     # ─── Preparación de matrices ───
 
-    def _imputar(self, x: "np.ndarray") -> "np.ndarray":
-        """NaN → media de columna del entrenamiento (0 si toda-NaN)."""
-        x = np.atleast_2d(np.asarray(x, dtype=np.float64))
-        if self._medias_columnas is None:
+    def _preparar(self, x: "np.ndarray") -> "np.ndarray":
+        """NaN → media de columna y z-score por columna (0.17.2).
+
+        La estandarización centró-el ridge: las features viven en
+        escalas dispares (lags en W, armónicos ±1, temperatura ~10 °C)
+        y una sola λ las regulariza injustamente — el modelo apenas
+        podía contra el perfil (MAPE 123 vs 67 %, 4-dic). NaN → 0
+        equivale a imputar la media en el espacio estandarizado.
+        """
+        x = np.atleast_2d(np.asarray(x, dtype=np.float64)).copy()
+        if self._medias_columnas is None or self._desv_columnas is None:
             return np.nan_to_num(x, nan=0.0)
-        x = x.copy()
-        for j in range(x.shape[1]):
-            columna = np.isnan(x[:, j])
-            if columna.any():
-                x[columna, j] = self._medias_columnas[j]
-        return x
+        x = (x - self._medias_columnas) / self._desv_columnas
+        return np.nan_to_num(x, nan=0.0)
 
     @staticmethod
     def _con_intercepto(x: "np.ndarray") -> "np.ndarray":
@@ -297,14 +309,19 @@ class ForecasterML:
             x = x[filas_con_lag7]
             y = y[filas_con_lag7]
 
-        # Imputación: medias de columna (0 en columnas sin datos)
+        # 0.17.2 — medias y desviaciones por columna (solo valores
+        # válidos) para el z-score de ``_preparar``: entrenamiento y
+        # predicción deben estandarizar igual
         medias = np.zeros(x.shape[1])
+        desvs = np.ones(x.shape[1])
         for j in range(x.shape[1]):
             validos = x[:, j][~np.isnan(x[:, j])]
             if validos.size:
                 medias[j] = validos.mean()
+                desvs[j] = max(float(validos.std()), 1e-9)
         self._medias_columnas = medias
-        x = self._imputar(x)
+        self._desv_columnas = desvs
+        x = self._preparar(x)
 
         xd = self._con_intercepto(x)
         d = xd.shape[1]
@@ -323,19 +340,24 @@ class ForecasterML:
         self.metricas["n_entrenamiento"] = len(dataset)
 
     def evaluar_mape(self, dataset: DatasetML) -> float | None:
-        """MAPE % del dataset dado (None sin modelo o sin datos)."""
+        """MAPE % del dataset dado (None sin modelo o sin datos).
+
+        0.17.2: divisor con suelo ``MAPE_DIVISOR_MIN_W`` (300 W) — el
+        suelo de 1 W anterior hacía que los tramos nocturnos de bajo
+        consumo dominaran la métrica y la decisión de adopción.
+        """
         if self._pesos is None or len(dataset) == 0:
             return None
         yhat = self.predecir_array(dataset.x)
         y = np.asarray(dataset.y, dtype=np.float64)
-        divisor = np.maximum(np.abs(y), 1.0)
+        divisor = np.maximum(np.abs(y), MAPE_DIVISOR_MIN_W)
         return float(np.mean(np.abs(y - yhat) / divisor) * 100.0)
 
     def predecir_array(self, x: np.ndarray) -> np.ndarray:
         """p50 (W) por fila; banda disponible como offsets."""
         if self._pesos is None:
             raise RuntimeError("ForecasterML sin entrenar")
-        xd = self._con_intercepto(self._imputar(x))
+        xd = self._con_intercepto(self._preparar(x))
         return xd @ self._pesos
 
     @property
@@ -357,6 +379,7 @@ class ForecasterML:
                 {
                     "pesos": self._pesos,
                     "medias": self._medias_columnas,
+                    "desv": self._desv_columnas,
                     "offset_p10": self._offset_p10,
                     "offset_p90": self._offset_p90,
                     "metricas": dict(self.metricas),
@@ -365,15 +388,28 @@ class ForecasterML:
             )
 
     def cargar(self) -> bool:
-        """Restaura modelo+banda+métricas; False si no existe."""
+        """Restaura modelo+banda+métricas; False si no existe.
+
+        0.17.2: los modelos previos a la estandarización (sin
+        ``desv``) quedan descartados — sus pesos viven en el espacio
+        sin estandarizar y no sirven con la predicción nueva; el
+        perfil cubre hasta el reentrenamiento diario (04:35).
+        """
         if self._ruta_modelo is None or not self._ruta_modelo.exists():
             return False
         import pickle
 
         with open(self._ruta_modelo, "rb") as fichero:
             datos = pickle.load(fichero)
+        if "desv" not in datos:
+            _LOGGER.warning(
+                "Modelo ML previo a la estandarización (0.17.2): "
+                "descartado; perfil hasta el próximo reentrenamiento"
+            )
+            return False
         self._pesos = datos["pesos"]
         self._medias_columnas = datos["medias"]
+        self._desv_columnas = datos["desv"]
         self._offset_p10 = datos["offset_p10"]
         self._offset_p90 = datos["offset_p90"]
         self.metricas = datos.get("metricas", {})
