@@ -12,7 +12,7 @@
 Ninguna entidad escribe en el inversor por sí misma: todo pasa por el
 ``EjecutorControl`` y sus salvaguardas.
 """
-# versión 0.12.3
+# versión 0.17.3
 
 import logging
 from typing import Any
@@ -134,13 +134,17 @@ def escribir_parametro_caliente(hass, entry, clave: str, valor) -> None:
 class SwitchUsarLP(SwitchEntity):
     """Selección en caliente del planner: LP (ON) o greedy (OFF, D-F5.2).
 
+    Nomenclatura de comportamiento (0.17.3), no de motor: ON = «coste
+    mínimo» (LP: reparte la carga por los tramos más baratos del día;
+    en la madrugada arranca tarde pero completa), OFF = «carga
+    temprana» (greedy: la carga garantizada arranca a las 00:00).
     Conmuta ``entry.data["algoritmo_planificador"]`` y recalcula el
     plan al instante; si el LP fallara, el CoordinadorPlan recurre al
     greedy solo (nada que hacer aquí).
     """
 
     _attr_unique_id = SWITCH_USAR_LP
-    _attr_name = "Usar planificador LP"
+    _attr_name = "Coste mínimo (LP)"
     _attr_has_entity_name = True
     _attr_icon = "mdi:math-compass"
 
