@@ -15,7 +15,7 @@ periodicidad diaria), ``dia_semana`` (sin/cos), ``es_festivo``,
 entidad) y ``consumo_mismo_tramo_{7,14,21,28}d`` (NaN si el histórico
 no llega).
 """
-# versión 0.17.2
+# versión 0.18.0
 
 import logging
 from dataclasses import dataclass
@@ -30,7 +30,18 @@ from custom_components.optimizador_bateria_omie.const import (
 
 _LOGGER = logging.getLogger(__name__)
 
-LAGS_DIAS = (7, 14, 21, 28)
+# 0.18.0 — paso B del diagnóstico F5: la media diaria de temperatura
+# planchaba la señal de la aerotermia (dominante del consumo de la
+# casa). Features nuevas: temperatura POR TRAMO + grados de
+# calentamiento + ``perfil_p50`` (apilamiento: el ML parte del
+# perfil y aprende las correcciones) + lags de 1-2 días (régimen
+# reciente). El ML estandarizado seguía peor que el perfil (132 vs
+# 71 %, 8-dic): déficit de información, no de escala.
+LAGS_DIAS = (1, 2, 7, 14, 21, 28)
+
+# Temperatura de referencia de calefacción (°C): por debajo, la
+# aerotermia dispara el consumo — linealiza la relación frío→W
+GRADOS_REF_C = 16.0
 
 # 0.17.2 — suelo del divisor del MAPE: con ``max(|y|, 1 W)`` los
 # tramos de consumo bajo (noche: 50-300 W) disparaban el porcentaje
@@ -40,6 +51,11 @@ LAGS_DIAS = (7, 14, 21, 28)
 # contra la base y no contra casi-cero.
 MAPE_DIVISOR_MIN_W = 300.0
 
+# 0.18.0 — versión de features del modelo: cambia con cada alteración
+# de COLUMNAS (temperatura por tramo, grados, perfil_p50, lags 1-2 d).
+# Los pickles de otra versión se descartan al cargar.
+VERSION_MODELO = 2
+
 # Orden fijo de columnas del dataset; los valores faltantes viajan
 # como NaN (el ridge los imputa con la media de columna del entrenar)
 COLUMNAS = (
@@ -48,7 +64,9 @@ COLUMNAS = (
     "diasem_sen",
     "diasem_cos",
     "es_festivo",
-    "temperatura_media",
+    "temperatura_tramo",
+    "grados_calentamiento",
+    "perfil_p50",
     *(
         f"consumo_mismo_tramo_{d}d"
         for d in LAGS_DIAS
@@ -100,24 +118,43 @@ def construir_ejemplo(
     tramo: int,
     festivos: set[date],
     lags: dict[tuple[date, int], float],
-    temperature: float | None = None,
+    temperatura_tramo: float | None = None,
+    perfil_p50: float | None = None,
     consumo_w: float | None = None,
 ) -> EjemploML:
     """Fila de dataset para un tramo de un día.
 
     ``lags`` mapea ``(fecha, tramo) → consumo W`` del histórico; para
-    los lags de 7/14/21/28 d se consulta ``(fecha - d, tramo)``.
+    los lags de ``LAGS_DIAS`` se consulta ``(fecha - d, tramo)``.
+
+    0.18.0: ``temperatura_tramo`` es la temperatura (°C) prevista o
+    real de ESE tramo (no la media del día) y ``perfil_p50`` el p50
+    del perfil para (tipo de día, tramo) — apilamiento: el ridge
+    parte del perfil y aprende las correcciones (clima, régimen).
     """
     tramo_sen, tramo_cos = _doblete(tramo, TRAMOS_POR_DIA)
     diasem_sen, diasem_cos = _doblete(fecha.weekday(), 7)
+    temperatura = (
+        float(temperatura_tramo)
+        if temperatura_tramo is not None
+        else float("nan")
+    )
     features: dict[str, float] = {
         "tramo_sen": tramo_sen,
         "tramo_cos": tramo_cos,
         "diasem_sen": diasem_sen,
         "diasem_cos": diasem_cos,
         "es_festivo": 1.0 if fecha in festivos else 0.0,
-        "temperatura_media": (
-            float(temperature) if temperature is not None else float("nan")
+        "temperatura_tramo": temperatura,
+        "grados_calentamiento": (
+            max(0.0, GRADOS_REF_C - temperatura)
+            if temperatura_tramo is not None
+            else float("nan")
+        ),
+        "perfil_p50": (
+            float(perfil_p50)
+            if perfil_p50 is not None
+            else float("nan")
         ),
     }
     for dias in LAGS_DIAS:
@@ -147,13 +184,18 @@ def _tramo_de(momento: datetime) -> int:
 def construir_dataset(
     muestras: list,
     festivos: set[date],
-    temperaturas: dict[date, float] | None = None,
+    temperaturas: dict[tuple[date, int], float] | None = None,
+    perfil_p50_de=None,
 ) -> DatasetML:
     """Dataset de entrenamiento desde las muestras del recorder.
 
     Una fila por muestra con su ``consumo_w`` como objetivo; los lags
-    faltantes y las temperaturas ausentes viajan como NaN (el modelo
-    los tolera).
+    faltantes, las temperaturas ausentes y el p50 del perfil viajan
+    como NaN (el modelo los tolera).
+
+    0.18.0: ``temperaturas`` mapea ``(fecha, tramo) → °C`` (por
+    tramo) y ``perfil_p50_de(fecha, tramo) → float | None`` aporta el
+    p50 del perfil estadístico (apilamiento).
     """
     temperaturas = temperaturas or {}
     lags = indice_lags(muestras)
@@ -163,7 +205,12 @@ def construir_dataset(
             _tramo_de(fecha),
             festivos,
             lags,
-            temperature=temperaturas.get(fecha.date()),
+            temperatura_tramo=temperaturas.get((fecha.date(), _tramo_de(fecha))),
+            perfil_p50=(
+                perfil_p50_de(fecha.date(), _tramo_de(fecha))
+                if perfil_p50_de is not None
+                else None
+            ),
             consumo_w=muestra.valor_w,
         )
         for fecha, muestra in (
@@ -199,14 +246,23 @@ def predecir_features(
     fecha: date,
     festivos: set[date],
     lags: dict[tuple[date, int], float],
-    temperaturas: dict[date, float] | None = None,
+    temperaturas: dict[int, float] | None = None,
+    perfil_p50_de=None,
 ) -> np.ndarray:
-    """Matriz de features de los 96 tramos de ``fecha`` (predicción)."""
+    """Matriz de features de los 96 tramos de ``fecha`` (predicción).
+
+    0.18.0: ``temperaturas`` mapea ``tramo → °C`` previsto de ese
+    tramo del día ``fecha``; ``perfil_p50_de(tramo)`` el p50 del
+    perfil para el tipo de día.
+    """
     temperaturas = temperaturas or {}
     ejemplos = [
         construir_ejemplo(
             fecha, tramo, festivos, lags,
-            temperature=temperaturas.get(fecha),
+            temperatura_tramo=temperaturas.get(tramo),
+            perfil_p50=(
+                perfil_p50_de(tramo) if perfil_p50_de is not None else None
+            ),
         )
         for tramo in range(TRAMOS_POR_DIA)
     ]
@@ -377,6 +433,7 @@ class ForecasterML:
         with open(self._ruta_modelo, "wb") as fichero:
             pickle.dump(
                 {
+                    "version": VERSION_MODELO,
                     "pesos": self._pesos,
                     "medias": self._medias_columnas,
                     "desv": self._desv_columnas,
@@ -394,6 +451,8 @@ class ForecasterML:
         ``desv``) quedan descartados — sus pesos viven en el espacio
         sin estandarizar y no sirven con la predicción nueva; el
         perfil cubre hasta el reentrenamiento diario (04:35).
+        0.18.0: además de la estandarización, la versión de features
+        debe coincidir (``VERSION_MODELO``).
         """
         if self._ruta_modelo is None or not self._ruta_modelo.exists():
             return False
@@ -401,9 +460,12 @@ class ForecasterML:
 
         with open(self._ruta_modelo, "rb") as fichero:
             datos = pickle.load(fichero)
-        if "desv" not in datos:
+        if (
+            "desv" not in datos
+            or datos.get("version") != VERSION_MODELO
+        ):
             _LOGGER.warning(
-                "Modelo ML previo a la estandarización (0.17.2): "
+                "Modelo ML de otra versión de features/escala: "
                 "descartado; perfil hasta el próximo reentrenamiento"
             )
             return False

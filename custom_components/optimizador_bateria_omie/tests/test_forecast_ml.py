@@ -60,7 +60,12 @@ class TestColumnas:
         for dias in LAGS_DIAS:
             assert f"consumo_mismo_tramo_{dias}d" in COLUMNAS
         assert "es_festivo" in COLUMNAS
-        assert "temperatura_media" in COLUMNAS
+        # 0.18.0 (paso B): temperatura por tramo + grados + apilamiento
+        assert "temperatura_tramo" in COLUMNAS
+        assert "grados_calentamiento" in COLUMNAS
+        assert "perfil_p50" in COLUMNAS
+        assert "temperatura_media" not in COLUMNAS
+        assert 1 in LAGS_DIAS and 2 in LAGS_DIAS  # régimen reciente
 
 
 class TestConstruirEjemplo:
@@ -88,12 +93,37 @@ class TestConstruirEjemplo:
         assert np.isnan(ejemplo.features["consumo_mismo_tramo_14d"])
 
     def test_temperatura_nan_si_falta(self):
-        ejemplo = construir_ejemplo(HOY, 5, set(), {}, temperature=None)
-        assert np.isnan(ejemplo.features["temperatura_media"])
-        ejemplo2 = construir_ejemplo(
-            HOY, 5, set(), {}, temperature=17.5
+        ejemplo = construir_ejemplo(
+            HOY, 5, set(), {}, temperatura_tramo=None
         )
-        assert ejemplo2.features["temperatura_media"] == pytest.approx(17.5)
+        assert np.isnan(ejemplo.features["temperatura_tramo"])
+        assert np.isnan(ejemplo.features["grados_calentamiento"])
+        ejemplo2 = construir_ejemplo(
+            HOY, 5, set(), {}, temperatura_tramo=17.5
+        )
+        assert ejemplo2.features["temperatura_tramo"] == pytest.approx(17.5)
+        # Grados de calentamiento: 16 − 17,5 < 0 → 0 (día templado)
+        assert ejemplo2.features["grados_calentamiento"] == 0.0
+        frio = construir_ejemplo(
+            HOY, 5, set(), {}, temperatura_tramo=7.5
+        )
+        # 16 − 7,5 = 8,5 grados: la señal de la aerotermia
+        assert frio.features["grados_calentamiento"] == pytest.approx(8.5)
+
+    def test_perfil_p50_apilamiento(self):
+        """0.18.0: el p50 del perfil viaja como feature; NaN si falta."""
+        ejemplo = construir_ejemplo(HOY, 5, set(), {}, perfil_p50=850.0)
+        assert ejemplo.features["perfil_p50"] == pytest.approx(850.0)
+        sin_perfil = construir_ejemplo(HOY, 5, set(), {})
+        assert np.isnan(sin_perfil.features["perfil_p50"])
+
+    def test_lag_de_1_dia_aparece(self):
+        """0.18.0: régimen reciente — el tramo de ayer es feature."""
+        lags = {(HOY - timedelta(days=1), 40): 2100.0}
+        ejemplo = construir_ejemplo(HOY, 40, set(), lags)
+        assert ejemplo.features["consumo_mismo_tramo_1d"] == (
+            pytest.approx(2100.0)
+        )
 
 
 class TestDataset:

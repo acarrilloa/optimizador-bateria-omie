@@ -14,7 +14,7 @@ features del ML → esos días usa el perfil.
 Nunca se inventan valores: los tramos sin datos suficientes quedan a
 ``None`` (cascada D6) y el greedy los trata como 0 W con warning.
 """
-# versión 0.17.2
+# versión 0.18.0
 
 import json
 import logging
@@ -285,6 +285,7 @@ class PredictorConsumo:
             muestras,
             self._festivos_del_periodo(muestras),
             temperaturas=await self._temperaturas_entrenamiento(dias),
+            perfil_p50_de=self._perfil_p50_entrenamiento(muestras),
         )
         corte = int(len(dataset) * 0.7)
         entreno = DatasetML(
@@ -360,10 +361,14 @@ class PredictorConsumo:
             return None
         return (errores / n) * 100.0
 
-    async def _temperaturas_entrenamiento(self, dias: int) -> dict:
-        """Medias diarias históricas (F5-U5) — {} si no hay sensor.
+    async def _temperaturas_entrenamiento(
+        self, dias: int
+    ) -> dict[tuple[date, int], float]:
+        """Temperatura por tramo del histórico (F5-U5) — {} si no hay.
 
-        La consulta al recorder es bloqueante: executor job.
+        0.18.0 (paso B): por tramo, no media diaria — la señal de la
+        aerotermia. La consulta al recorder es bloqueante: executor
+        job.
         """
         from custom_components.optimizador_bateria_omie import clima
 
@@ -371,8 +376,30 @@ class PredictorConsumo:
         if not entity_id:
             return {}
         return await self.hass.async_add_executor_job(
-            clima.temperaturas_diarias, self.hass, entity_id, dias
+            clima.temperaturas_por_tramo, self.hass, entity_id, dias
         )
+
+    def _perfil_p50_entrenamiento(self, muestras: list):
+        """Callable ``(fecha, tramo) → p50`` del perfil (0.18.0).
+
+        El apilamiento necesita el p50 del perfil para CADA fila de
+        entrenamiento con el tipo de día de esa fecha.
+        """
+        tipo_de = {
+            fecha: self.tipo_dia(fecha)
+            for fecha in {
+                m.ts_utc.astimezone().date() for m in muestras
+            }
+        }
+
+        def _p50(fecha: date, tramo: int) -> float | None:
+            entrada = self._perfil.entrada(
+                "consumo", tipo_de.get(fecha, TIPO_LABORABLE), tramo
+            )
+            p50 = (entrada or {}).get("p50")
+            return float(p50) if p50 is not None else None
+
+        return _p50
 
     def _usar_ml(self, fecha: date, festivo_hoy: bool) -> bool:
         """¿Predice el ML para ``fecha``? (guardrail + festivo manual)."""
@@ -386,18 +413,21 @@ class PredictorConsumo:
     def _predecir_ml(self, fecha: date) -> list[PercentilesTramo]:
         """Predicción p10/p50/p90 del ML para los 96 tramos.
 
-        Con ``entity_id_clima`` configurado (F5-U5, AEMET), la
-        temperatura media prevista entra como feature; si no, NaN.
+        0.18.0: ``entity_id_clima`` (AEMET) aporta la temperatura
+        **por tramo** prevista (forecast horario con fallback al
+        diario) y el p50 del perfil entra como feature de
+        apilamiento; si no hay, viajan como NaN.
         """
         from custom_components.optimizador_bateria_omie import clima
 
         festivos = {fecha} if self._es_fecha_festivo(fecha) else set()
-        temperatura = clima.temperatura_media_prevista(
+        temperaturas = clima.temperaturas_previstas_por_tramo(
             self.hass, self._params.get(CONF_ENTITY_ID_CLIMA) or "", fecha
         )
         x = predecir_features(
             fecha, festivos, self._lags_ml,
-            temperaturas={fecha: temperatura} if temperatura else None,
+            temperaturas=temperaturas,
+            perfil_p50_de=self._perfil_p50_de(fecha),
         )
         p50s = self._ml.predecir_array(x)
         off10, off90 = self._ml.banda
@@ -409,6 +439,18 @@ class PredictorConsumo:
             )
             for p in p50s
         ]
+
+    def _perfil_p50_de(self, fecha: date):
+        """Callable ``tramo → p50`` del perfil para ``fecha`` (0.18.0)."""
+
+        def _p50(tramo: int) -> float | None:
+            entrada = self._perfil.entrada(
+                "consumo", self.tipo_dia(fecha), tramo
+            )
+            p50 = (entrada or {}).get("p50")
+            return float(p50) if p50 is not None else None
+
+        return _p50
 
     async def async_preparar_ml(self) -> None:
         """Arranque: carga o reentrena, y refresca lags (tolerante)."""
