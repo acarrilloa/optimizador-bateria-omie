@@ -311,3 +311,52 @@ class TestCargaGarantizadaLP0170:
             t for t in plan.tramos
             if t.fecha == MANANA and t.accion == ACCION_CARGA_RED
         ]
+
+
+class TestProyeccionHonestas0181:
+    """0.18.1 — tramos PASADOS de hoy congelados al SOC real.
+
+    Sin el congelado, el LP replaneaba el día completo con el SOC
+    actual en el tramo 0: cargaba en el valle YA transcurrido y la
+    proyección llegaba al tope aunque la batería real estuviera por
+    la mitad (misma ficción que el greedy, corregida en 0.18.1).
+    """
+
+    def test_pasados_congelados_y_futuro_carga(self):
+        from datetime import datetime
+        from unittest.mock import patch
+
+        class _Reloj1255:
+            @staticmethod
+            def now(tz=None):
+                return datetime(2026, 11, 10, 12, 55).astimezone()
+
+        # Pasado caro + valle futuro 13:00-16:00 + punta
+        precios = [0.30] * 52 + [0.08] * 12 + [0.30] * 32
+        with patch(
+            "custom_components.optimizador_bateria_omie.planner_lp"
+            ".datetime",
+            _Reloj1255,
+        ):
+            plan = _lp(soc_objetivo_madrugada=0).planificar(
+                HOY, precios, None, _prediccion(), None, 20.0,
+            )
+        assert plan.estado == ESTADO_OK
+        # 12:55 → tramo 51 en curso: los tramos 0..50 son pasados
+        pasados = [t for t in plan.tramos if t.tramo < 51]
+        assert len(pasados) == 51
+        # Congelados: sin carga ni venta y SOC plano al valor real
+        assert all(t.potencia_carga_red_w == 0 for t in pasados)
+        assert all(t.potencia_venta_red_w == 0 for t in pasados)
+        assert all(
+            abs(t.soc_previsto_pct - 20.0) < 0.01 for t in pasados
+        )
+        # Motivo con el recuento de tramos congelados
+        assert any("51 tramos pasados" in m for m in plan.motivos)
+        # El futuro barato SÍ carga desde el SOC real
+        futuros = [t for t in plan.tramos if t.tramo >= 52]
+        cargas = [
+            t for t in futuros if t.accion == ACCION_CARGA_RED
+        ]
+        assert cargas, "el valle futuro debe programar carga"
+        assert cargas[0].soc_previsto_pct < 35.0

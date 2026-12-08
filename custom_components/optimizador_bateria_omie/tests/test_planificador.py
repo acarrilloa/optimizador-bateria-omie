@@ -12,6 +12,7 @@ import pytest
 from custom_components.optimizador_bateria_omie.planificador import (
     ACCION_AUTOCONSUMO,
     ACCION_CARGA_RED,
+    ACCION_MANTENER,
     ACCION_VENTA_RED,
     ESTADO_OK,
     ESTADO_PERFIL_INSUFICIENTE,
@@ -531,3 +532,66 @@ class TestCargaGarantizada0170:
         assert cargas, "la madrugada en curso debe seguir cargando"
         assert cargas[0].tramo == 12  # 03:00: tramo en curso
         assert cargas[-1].tramo < 32
+
+
+class TestProyeccionHonestas0181:
+    """0.18.1 — los tramos PASADOS de hoy no se replayan.
+
+    Reproducción del bug de producción del 8-dic: plan construido a
+    mediodía con valle barato ya transcurrido; el replay ficticio
+    llenaba la proyección al tope (SOC previsto 99 % con la batería
+    real al 43 %) y el room nulo impedía cargar de verdad.
+    """
+
+    def test_pasados_planos_y_futuro_carga(self):
+        class _Reloj1255:
+            @staticmethod
+            def now(tz=None):
+                return datetime(2026, 10, 21, 12, 55).astimezone()
+
+        # Pasado caro (00:00-13:00, ya transcurrido) + valle futuro
+        # 13:00-16:00 + punta el resto: el futuro barato debe cargar
+        precios = [0.30] * 52 + [0.08] * 12 + [0.30] * 32
+        with patch(
+            "custom_components.optimizador_bateria_omie.planificador"
+            ".datetime",
+            _Reloj1255,
+        ):
+            plan = _planificador().planificar(
+                HOY, precios, None, _prediccion(), None, 20.0,
+            )
+        # 12:55 → tramo 51 en curso: los tramos 0..50 son pasados
+        pasados = [t for t in plan.tramos if t.tramo < 51]
+        assert len(pasados) == 51
+        assert all(t.accion == ACCION_MANTENER for t in pasados)
+        assert all(t.potencia_carga_red_w == 0 for t in pasados)
+        assert all(t.potencia_venta_red_w == 0 for t in pasados)
+        # Proyección plana al SOC real, sin la carga ficticia del valle
+        assert all(
+            abs(t.soc_previsto_pct - 20.0) < 0.01 for t in pasados
+        )
+        # El motivo deja rastro de la proyección honesta
+        assert any("51 tramos pasados" in m for m in plan.motivos)
+        # El futuro barato SÍ carga desde el SOC real
+        futuros = [t for t in plan.tramos if t.tramo >= 52]
+        assert any(t.accion == ACCION_CARGA_RED for t in futuros)
+        carga = next(
+            t for t in futuros if t.accion == ACCION_CARGA_RED
+        )
+        assert carga.tramo >= 52
+        # La carga futura parte del SOC real (20 %), no del tope
+        # ficticio del replay: primer tramo de carga ≈ 20 + 1 tramo
+        assert carga.soc_previsto_pct < 35.0
+
+    def test_fecha_pasada_no_toca_pasados(self):
+        """Fecha del plan ≠ hoy real (tests deterministas con fechas
+        fijas pasadas): sin congelado, el día completo se replanea
+        como antes de 0.18.1."""
+        plan = _planificador().planificar(
+            MANANA, _precios_valle_punta(), None, _prediccion(
+                fecha=MANANA
+            ), None, 20.0,
+        )
+        assert not any("tramos pasados" in m for m in plan.motivos)
+        nocturno0 = plan.tramos[0]
+        assert nocturno0.accion == ACCION_CARGA_RED

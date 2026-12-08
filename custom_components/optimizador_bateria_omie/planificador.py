@@ -35,7 +35,7 @@ red: ``min(potencia_max_carga, potencia_contratada − consumo − margen)``,
 nunca negativa. Sin precios → ``sin_precios``; perfil insuficiente →
 plan trivial de solo-autoconsumo (D18). Nada se inventa.
 """
-# versión 0.17.1
+# versión 0.18.1
 
 import logging
 from dataclasses import dataclass, field
@@ -374,6 +374,7 @@ class PlanificadorGreedy:
         ahora = datetime.now().astimezone()
         hoy_real = ahora.date()
         tramo_actual_hoy = ahora.hour * 4 + ahora.minute // 15
+        tramos_pasados = 0
         for fecha_dia, precios, prediccion, es_hoy in dias:
             mediana_dia = _mediana(precios)
             objetivo_madrugada = soc_objetivo_madrugada_efectivo(
@@ -383,6 +384,38 @@ class PlanificadorGreedy:
                 tramo_global += 1
                 precio = precios[tramo]
                 consumo_p = prediccion.consumo[tramo]
+                # 0.18.1 — proyección honesta: los tramos PASADOS de hoy
+                # no se replayan. El replay ficticio (cargar en el valle
+                # barato de la madrugada ya transcurrida, FV del
+                # mediodía...) llenaba la proyección hasta el tope y
+                # bloqueaba la carga real con la batería al 43 %
+                # (domingo 8-dic: plan MANTENER con SOC previsto 99).
+                # El pasado se publica plano y el futuro se decide
+                # desde el SOC real.
+                if (
+                    es_hoy
+                    and fecha_dia == hoy_real
+                    and tramo < tramo_actual_hoy
+                ):
+                    tramos_pasados += 1
+                    plan.tramos.append(
+                        PlanTramo(
+                            fecha=fecha_dia,
+                            tramo=tramo,
+                            hora=(
+                                f"{tramo // 4:02d}:{(tramo % 4) * 15:02d}"
+                            ),
+                            accion=ACCION_MANTENER,
+                            potencia_bateria_w=0.0,
+                            potencia_carga_red_w=0.0,
+                            potencia_venta_red_w=0.0,
+                            soc_previsto_pct=round(soc, 2),
+                            precio_referencia_eur_kwh=precio,
+                            ahorro_tramo_eur=0.0,
+                            insuficiente=consumo_p is None,
+                        )
+                    )
+                    continue
                 fv_p = prediccion.fv[tramo] if prediccion.fv else None
                 consumo = consumo_p.p50 if consumo_p else 0.0
                 fv = fv_p.p50 if fv_p else 0.0
@@ -590,6 +623,12 @@ class PlanificadorGreedy:
 
             if not es_hoy:
                 plan.motivos.append("horizonte incluye mañana")
+
+        if tramos_pasados > 0:
+            plan.motivos.append(
+                f"{tramos_pasados} tramos pasados: proyección "
+                "desde el SOC real (0.18.1)"
+            )
 
         plan.coste_sin_plan_eur = round(plan.coste_sin_plan_eur, 4)
         plan.coste_con_plan_eur = round(plan.coste_con_plan_eur, 4)

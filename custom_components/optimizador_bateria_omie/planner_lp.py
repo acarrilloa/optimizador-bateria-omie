@@ -35,7 +35,7 @@ soc_objetivo_madrugada_efectivo`` al fin de la ventana de madrugada de
 cada día del horizonte (mismo objetivo modulado que el greedy). El LP
 elige los tramos más baratos que cumplen la garantía.
 """
-# versión 0.17.0
+# versión 0.18.1
 
 import logging
 import math
@@ -171,6 +171,31 @@ class PlanificadorLP:
 
         problema += soc[0] == float(soc_actual)
 
+        # 0.18.1 — proyección honesta: los tramos PASADOS de hoy se
+        # congelan al SOC real (imp = consumo de la casa, sin carga
+        # ni descarga ni venta). Sin esto, el LP replaneaba el día
+        # completo con ``soc_actual`` en el tramo 0 y llenaba la
+        # batería con el valle ya transcurrido — la misma ficción del
+        # greedy corregida en 0.18.1. La cadena de SOC queda
+        # automáticamente plana en ``soc_actual`` hasta el tramo
+        # actual; el excedente FV del pasado se curtaila por balance.
+        ahora = datetime.now().astimezone()
+        tramos_pasados = 0
+        if dias and dias[0][0] == ahora.date():
+            tramo_actual_hoy = ahora.hour * 4 + ahora.minute // 15
+            for g in range(min(tramo_actual_hoy, len(precios))):
+                problema += imp[g] == consumos[g], f"imp_pasado_{g}"
+                problema += exp[g] == 0, f"exp_pasado_{g}"
+                problema += (
+                    cargabat[g] == 0,
+                    f"cargabat_pasado_{g}",
+                )
+                problema += (
+                    descargabat[g] == 0,
+                    f"descargabat_pasado_{g}",
+                )
+            tramos_pasados = min(tramo_actual_hoy, len(precios))
+
         # Restricciones duras de importación (D10): la casa siempre
         # puede abastecerse de red; solo limita la potencia contratada
         for g in range(n):
@@ -227,7 +252,6 @@ class PlanificadorLP:
         # El solver reparte la carga en los tramos más baratos que
         # cumplen la garantía (contraste con el greedy: cronológico
         # desde el inicio de la ventana, margen máximo de completitud).
-        ahora = datetime.now().astimezone()
         offsets = [0]
         for _, precios_dia, _ in dias:
             offsets.append(offsets[-1] + len(precios_dia))
@@ -278,6 +302,11 @@ class PlanificadorLP:
         for fecha_dia, _, _ in dias:
             if fecha_dia != fecha:
                 plan.motivos.append("horizonte incluye mañana")
+        if tramos_pasados > 0:
+            plan.motivos.append(
+                f"{tramos_pasados} tramos pasados: proyección "
+                "desde el SOC real (0.18.1)"
+            )
 
         g = 0
         for fecha_dia, precios_dia, prediccion in dias:
