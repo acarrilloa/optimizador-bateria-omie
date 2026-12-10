@@ -1,0 +1,54 @@
+# Tarjeta: Predicción de consumo hoy (W)
+# Pestaña «Ahorro» del panel Sistema de domótica.
+#
+# NOTA (10-dic): la curva salía vacía porque apexcharts-card dibuja
+# por defecto la ventana [ahora−24h, ahora] y el atributo
+# ``consumo_hoy`` del sensor solo contiene los tramos FUTUROS de hoy
+# (desde el tramo en curso hasta las 23:45): todos los puntos caían
+# después del borde derecho del gráfico y se recortaban. ``span:
+# offset: '+24h'`` desplaza la ventana a [ahora, ahora+24h].
+type: custom:apexcharts-card
+header:
+  title: Predicción de consumo hoy (W)
+  show: true
+graph_span: 24h
+span:
+  offset: "+24h"
+now:
+  show: true
+series:
+  - entity: sensor.inversor_optimizador_bateria_omie_prediccion_consumo
+    name: p50
+    type: line
+    stroke_width: 2
+    data_generator: |
+      return (entity.attributes.consumo_hoy || []).map(p => {
+        const [h, m] = p.hora.split(':').map(Number);
+        const d = new Date();
+        d.setHours(h, m, 0, 0);
+        return [d.getTime(), p.p50];
+      });
+  - entity: sensor.inversor_optimizador_bateria_omie_prediccion_consumo
+    name: p10
+    type: line
+    stroke_width: 1
+    opacity: 0.4
+    data_generator: |
+      return (entity.attributes.consumo_hoy || []).map(p => {
+        const [h, m] = p.hora.split(':').map(Number);
+        const d = new Date();
+        d.setHours(h, m, 0, 0);
+        return [d.getTime(), p.p10];
+      });
+  - entity: sensor.inversor_optimizador_bateria_omie_prediccion_consumo
+    name: p90
+    type: line
+    stroke_width: 1
+    opacity: 0.4
+    data_generator: |
+      return (entity.attributes.consumo_hoy || []).map(p => {
+        const [h, m] = p.hora.split(':').map(Number);
+        const d = new Date();
+        d.setHours(h, m, 0, 0);
+        return [d.getTime(), p.p90];
+      });
