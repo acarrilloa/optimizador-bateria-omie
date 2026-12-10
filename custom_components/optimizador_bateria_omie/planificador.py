@@ -35,7 +35,7 @@ red: ``min(potencia_max_carga, potencia_contratada − consumo − margen)``,
 nunca negativa. Sin precios → ``sin_precios``; perfil insuficiente →
 plan trivial de solo-autoconsumo (D18). Nada se inventa.
 """
-# versión 0.18.1
+# versión 0.19.0
 
 import logging
 from dataclasses import dataclass, field
@@ -59,6 +59,7 @@ from custom_components.optimizador_bateria_omie.const import (
     CONF_SOC_MAX,
     CONF_SOC_MIN,
     CONF_SOC_OBJETIVO_MADRUGADA,
+    CONF_VENTANA_COBERTURA_PUNTA_H,
     DEFAULT_CAPACIDAD_BATERIA_KWH,
     DEFAULT_EFICIENCIA_ROUND_TRIP,
     DEFAULT_FIN_VENTANA_MADRUGADA_H,
@@ -75,9 +76,14 @@ from custom_components.optimizador_bateria_omie.const import (
     DEFAULT_SOC_MAX,
     DEFAULT_SOC_MIN,
     DEFAULT_SOC_OBJETIVO_MADRUGADA,
+    DEFAULT_VENTANA_COBERTURA_PUNTA_H,
+    FRACCION_PRECIO_PUNTA,
     HISTERESIS_MADRUGADA_PCT,
     HORA_FIN_MODULACION_MADRUGADA,
+    HORA_INICIO_BUSQUEDA_PUNTA,
+    MARGEN_TOPE_VENTANA_EUR,
     SUELO_OBJETIVO_MADRUGADA_PCT,
+    SUELO_OBJETIVO_PUNTA_PCT,
 )
 from custom_components.optimizador_bateria_omie.predictor_consumo import (
     TRAMOS_POR_DIA,
@@ -121,6 +127,8 @@ class ParametrosPlanner:
     soc_objetivo_madrugada: float = DEFAULT_SOC_OBJETIVO_MADRUGADA
     fin_ventana_madrugada_h: int = DEFAULT_FIN_VENTANA_MADRUGADA_H
     margen_cobertura_wh: float | None = DEFAULT_MARGEN_COBERTURA_WH
+    # 0.19.0 — cobertura garantizada de la punta de tarde
+    ventana_cobertura_punta_h: int = DEFAULT_VENTANA_COBERTURA_PUNTA_H
 
     @classmethod
     def desde_entry(cls, entry) -> "ParametrosPlanner":
@@ -173,6 +181,10 @@ class ParametrosPlanner:
             margen_cobertura_wh=data.get(
                 CONF_MARGEN_COBERTURA_WH, DEFAULT_MARGEN_COBERTURA_WH
             ),
+            ventana_cobertura_punta_h=int(data.get(
+                CONF_VENTANA_COBERTURA_PUNTA_H,
+                DEFAULT_VENTANA_COBERTURA_PUNTA_H,
+            )),
         )
 
 
@@ -252,6 +264,67 @@ def soc_objetivo_madrugada_efectivo(
     return max(
         min(p.soc_objetivo_madrugada, objetivo_necesidad), suelo
     )
+
+
+def _bloque_punta(
+    precios: list[float], primer_tramo: int
+) -> tuple[int, int] | None:
+    """0.19.0: bloque punta del día (tramos >= 90 % del máximo).
+
+    Busca desde ``HORA_INICIO_BUSQUEDA_PUNTA`` (la madrugada tiene su
+    propia garantía) hasta el fin del día; ``primer_tramo`` excluye
+    los tramos ya pasados de HOY (0.18.1). Devuelve ``(inicio, fin)``
+    — primero y último tramo que superan el umbral — o ``None`` si
+    no hay rango o el máximo es 0.
+    """
+    inicio_busqueda = max(HORA_INICIO_BUSQUEDA_PUNTA * 4, primer_tramo)
+    rango = range(inicio_busqueda, len(precios))
+    if not rango:
+        return None
+    max_precio = max(precios[t] for t in rango)
+    if max_precio <= 0:
+        return None
+    umbral = FRACCION_PRECIO_PUNTA * max_precio
+    tramos_punta = [t for t in rango if precios[t] >= umbral]
+    if not tramos_punta:
+        return None
+    return tramos_punta[0], tramos_punta[-1]
+
+
+def soc_objetivo_punta_efectivo(
+    p: ParametrosPlanner,
+    prediccion: PrediccionDia,
+    bloque: tuple[int, int] | None,
+) -> float | None:
+    """0.19.0: SOC objetivo al arranque del bloque punta.
+
+    ``clamp(soc_min + déficit previsto del bloque + margen, suelo
+    50 %, soc_max)``: sin tope configurable — la necesidad de la
+    punta manda y el usuario regula por ``margen_cobertura_wh``. El
+    suelo replica la lección 0.17.1 (el forecast puede fallar a la
+    baja). ``None`` si la cobertura está desactivada o sin bloque.
+    """
+    if p.ventana_cobertura_punta_h <= 0 or bloque is None:
+        return None
+    inicio, fin = bloque
+    capacidad_wh = p.capacidad_bateria_kwh * 1000.0
+    necesidad_wh = 0.0
+    for i in range(inicio, fin + 1):
+        c = prediccion.consumo[i]
+        f = prediccion.fv[i] if prediccion.fv else None
+        consumo = c.p50 if c is not None else 0.0
+        fv = f.p50 if f is not None else 0.0
+        if consumo - fv > 0:
+            necesidad_wh += (consumo - fv) * DELTA_T_H
+    margen = p.margen_cobertura_wh
+    if margen is None:
+        margen = 0.2 * p.capacidad_bateria_kwh * 1000.0
+    objetivo_necesidad = (
+        p.soc_min
+        + 100.0 * (necesidad_wh + float(margen)) / capacidad_wh
+    )
+    suelo = min(SUELO_OBJETIVO_PUNTA_PCT, p.soc_max)
+    return max(min(objetivo_necesidad, p.soc_max), suelo)
 
 
 class PlanificadorGreedy:
@@ -380,6 +453,65 @@ class PlanificadorGreedy:
             objetivo_madrugada = soc_objetivo_madrugada_efectivo(
                 self.p, prediccion
             )
+            # 0.19.0 — cobertura de la punta de tarde: bloque punta,
+            # objetivo modulado y ventana de recarga previa
+            bloque_punta = _bloque_punta(
+                precios,
+                tramo_actual_hoy
+                if (es_hoy and fecha_dia == hoy_real)
+                else 0,
+            )
+            objetivo_punta = soc_objetivo_punta_efectivo(
+                self.p, prediccion, bloque_punta
+            )
+            ventana_punta_inicio: int | None = None
+            tope_ventana_punta: float | None = None
+            tope_economico_punta: float | None = None
+            rescate_punta_inicio: int | None = None
+            if objetivo_punta is not None and bloque_punta is not None:
+                ventana_punta_inicio = max(
+                    bloque_punta[0]
+                    - self.p.ventana_cobertura_punta_h * 4,
+                    0,
+                )
+                precios_ventana = [
+                    precios[t]
+                    for t in range(
+                        ventana_punta_inicio, bloque_punta[0]
+                    )
+                ]
+                # Rentabilidad: cubrir la punta con batería cargada
+                # a p cuesta p/η_rt por kWh servido — solo compensa
+                # si p < precio_mín_bloque · η_rt. En un día plano
+                # (ratio 1) la cobertura pierde η y no aplica.
+                precio_bloque_min = min(
+                    precios[bloque_punta[0]:bloque_punta[1] + 1]
+                )
+                tope_economico_punta = precio_bloque_min * (
+                    self.p.eficiencia_round_trip / 100.0
+                )
+                if precios_ventana and any(
+                    p <= tope_economico_punta for p in precios_ventana
+                ):
+                    tope_ventana_punta = min(
+                        min(precios_ventana)
+                        + MARGEN_TOPE_VENTANA_EUR,
+                        tope_economico_punta,
+                    )
+                    rescate_punta_inicio = max(
+                        bloque_punta[0] - 4, ventana_punta_inicio
+                    )
+                else:
+                    # sin ningún tramo rentable en la ventana no hay
+                    # cobertura posible (no es un día de punta)
+                    objetivo_punta = None
+            if objetivo_punta is not None and bloque_punta is not None:
+                plan.motivos.append(
+                    f"cobertura punta "
+                    f"{bloque_punta[0] // 4:02d}:"
+                    f"{(bloque_punta[0] % 4) * 15:02d}: "
+                    f"objetivo {round(objetivo_punta)} %"
+                )
             for tramo in range(len(precios)):
                 tramo_global += 1
                 precio = precios[tramo]
@@ -474,6 +606,52 @@ class PlanificadorGreedy:
                     and precio <= self.p.precio_max_compra
                     and soc
                     < objetivo_madrugada - HISTERESIS_MADRUGADA_PCT
+                ):
+                    descarga_auto = 0.0
+                    carga_red = max(
+                        0.0,
+                        min(
+                            self._potencia_carga_red_max(consumo),
+                            self._room_carga_w(soc),
+                        ),
+                    )
+                    accion = (
+                        ACCION_CARGA_RED if carga_red > 0
+                        else ACCION_MANTENER
+                    )
+
+                # (1.6) 0.19.0 — cobertura garantizada de la punta de
+                # tarde: recarga en los tramos baratos de la ventana
+                # previa al bloque punta (precio <= mínimo de la
+                # ventana + margen), con rescate de última hora. En
+                # ambos casos bajo el tope de rentabilidad (cargar
+                # solo si cuesta menos que servir la punta por
+                # batería: precio < precio_mín_bloque · η_rt) y la
+                # tapa dura. El 9-dic la punta (0,44-0,48) encontró
+                # la batería al 66 %: el llano previo no cargaba por
+                # el filtro de mediana y el arbitraje oportunista no
+                # reserva para la punta.
+                if (
+                    objetivo_punta is not None
+                    and self.p.permitir_carga_red
+                    and carga_red == 0
+                    and ventana_punta_inicio is not None
+                    and ventana_punta_inicio <= tramo < bloque_punta[0]
+                    and (
+                        not es_hoy
+                        or (
+                            fecha_dia == hoy_real
+                            and tramo >= tramo_actual_hoy
+                        )
+                    )
+                    and precio <= self.p.precio_max_compra
+                    and precio <= tope_economico_punta
+                    and soc
+                    < objetivo_punta - HISTERESIS_MADRUGADA_PCT
+                    and (
+                        precio <= tope_ventana_punta
+                        or tramo >= rescate_punta_inicio
+                    )
                 ):
                     descarga_auto = 0.0
                     carga_red = max(

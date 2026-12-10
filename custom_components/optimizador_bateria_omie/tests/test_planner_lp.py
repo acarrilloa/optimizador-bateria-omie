@@ -360,3 +360,43 @@ class TestProyeccionHonestas0181:
         ]
         assert cargas, "el valle futuro debe programar carga"
         assert cargas[0].soc_previsto_pct < 35.0
+
+
+class TestCoberturaPuntaLP0190:
+    """0.19.0 — restricción LP de cobertura de la punta de tarde."""
+
+    def test_lp_carga_para_cubrir_punta(self):
+        """Llano == mediana (sin arbitraje): el LP solo carga porque
+        la cobertura lo exige, y llega al objetivo al arranque de la
+        punta (18:00, bloque al 90 % del máximo del día)."""
+        precios = [0.48 if 18 <= t // 4 < 21 else 0.24 for t in range(96)]
+        plan = _lp(soc_objetivo_madrugada=0).planificar(
+            HOY, list(precios), list(precios), _prediccion(),
+            _prediccion(fecha=MANANA), 20.0,
+        )
+        assert plan.estado == ESTADO_OK
+        cargas = [
+            t for t in plan.tramos
+            if t.fecha == MANANA and t.accion == ACCION_CARGA_RED
+        ]
+        assert cargas, "la cobertura obliga a cargar sin arbitraje"
+        arranque = next(
+            t for t in plan.tramos
+            if t.fecha == MANANA and t.tramo == 71  # 17:45
+        )
+        # objetivo efectivo: suelo del 50 % − histéresis de redondeo
+        assert arranque.soc_previsto_pct >= 49.0
+
+    def test_lp_dia_plano_sin_cobertura(self):
+        """Precios constantes: la restricción no se impone (perdería
+        η_rt) y el LP no carga sin arbitraje ni garantías."""
+        precios = [0.20] * 96
+        plan = _lp(soc_objetivo_madrugada=0).planificar(
+            HOY, list(precios), list(precios), _prediccion(),
+            _prediccion(fecha=MANANA), 20.0,
+        )
+        assert plan.estado == ESTADO_OK
+        assert not [
+            t for t in plan.tramos
+            if t.fecha == MANANA and t.accion == ACCION_CARGA_RED
+        ]

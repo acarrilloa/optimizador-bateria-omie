@@ -107,6 +107,19 @@ HISTERESIS_MADRUGADA_PCT = 2.0
 # El suelo nunca supera al propio objetivo configurado.
 SUELO_OBJETIVO_MADRUGADA_PCT = 50.0
 
+# 0.19.0 — cobertura garantizada de la punta de tarde: recarga en la
+# ventana previa al bloque punta del día (precio >= 90 % del máximo
+# desde las 16:00) hasta cubrir el déficit previsto del bloque. La
+# carga solo dispara en los tramos baratos de la ventana (precio <=
+# mínimo de la ventana + MARGEN_TOPE_VENTANA_EUR), con rescate de
+# última hora a cualquier precio bajo la tapa dura. 0 = desactivada.
+CONF_VENTANA_COBERTURA_PUNTA_H = "ventana_cobertura_punta_h"
+DEFAULT_VENTANA_COBERTURA_PUNTA_H = 6
+FRACCION_PRECIO_PUNTA = 0.90
+HORA_INICIO_BUSQUEDA_PUNTA = 16
+SUELO_OBJETIVO_PUNTA_PCT = 50.0
+MARGEN_TOPE_VENTANA_EUR = 0.02
+
 DEFAULT_VENTANA_HISTORICO = 28
 # Evento de disponibilidad de telemetría (0.11.2): data = {disponible, motivo}
 EVENT_SIN_TELEMETRIA = f"{DOMAIN}_sin_telemetria"

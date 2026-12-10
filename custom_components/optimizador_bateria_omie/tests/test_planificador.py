@@ -595,3 +595,172 @@ class TestProyeccionHonestas0181:
         assert not any("tramos pasados" in m for m in plan.motivos)
         nocturno0 = plan.tramos[0]
         assert nocturno0.accion == ACCION_CARGA_RED
+
+
+class TestCoberturaPunta0190:
+    """0.19.0 — cobertura garantizada de la punta de tarde.
+
+    Reproducción del 9-dic: la punta 18:00-21:00 (0,48) encontró la
+    batería al 66 % porque el llano previo (0,24) no superaba el
+    filtro de mediana. Con la garantía, el llano recarga hasta el
+    objetivo; en día plano (cargar = comprar la punta) no aplica
+    porque pierde η_rt.
+    """
+
+    @staticmethod
+    def _precios_punta_tarde(
+        llano: float = 0.24, punta: float = 0.48
+    ) -> list[float]:
+        """Llano casi todo el día + punta 18:00-21:00: el arbitraje
+        no dispara (llano == mediana), solo la garantía."""
+        return [
+            punta if 18 <= t // 4 < 21 else llano for t in range(96)
+        ]
+
+    def test_carga_en_ventana_hasta_objetivo(self):
+        precios = self._precios_punta_tarde()
+        plan = _planificador(
+            soc_objetivo_madrugada=0
+        ).planificar(
+            HOY, precios, precios, _prediccion(),
+            _prediccion(fecha=MANANA), 20.0,
+        )
+        cargas = [
+            t for t in plan.tramos
+            if t.fecha == MANANA and t.accion == ACCION_CARGA_RED
+        ]
+        # La ventana [12:00, 18:00) recarga; fuera de ella nada
+        assert cargas, "la cobertura debe recargar en la ventana"
+        assert all(48 <= t.tramo < 72 for t in cargas)
+        # SOC al arranque de la punta >= objetivo − histéresis
+        # (objetivo efectivo: suelo del 50 %)
+        arranque = next(
+            t for t in plan.tramos
+            if t.fecha == MANANA and t.tramo == 71
+        )
+        assert arranque.soc_previsto_pct >= 48.0
+        # El motivo documenta el objetivo
+        assert any("cobertura punta 18:00" in m for m in plan.motivos)
+
+    def test_desactivada_con_ventana_0(self):
+        """ventana_cobertura_punta_h = 0: sin garantía el llano
+        (precio == mediana) no carga — comportamiento 0.17.x."""
+        precios = self._precios_punta_tarde()
+        plan = _planificador(
+            soc_objetivo_madrugada=0, ventana_cobertura_punta_h=0
+        ).planificar(
+            HOY, precios, precios, _prediccion(),
+            _prediccion(fecha=MANANA), 20.0,
+        )
+        assert not [
+            t for t in plan.tramos
+            if t.fecha == MANANA and t.accion == ACCION_CARGA_RED
+        ]
+        assert not any("cobertura punta" in m for m in plan.motivos)
+
+    def test_dia_plano_no_compensa(self):
+        """Precios constantes: cubrir la punta con batería cuesta
+        p/η_rt > p — la cobertura no aplica (y el arbitraje tampoco,
+        precio == mediana)."""
+        plan = _planificador(
+            soc_objetivo_madrugada=0
+        ).planificar(
+            HOY, _precios_constantes(0.25),
+            _precios_constantes(0.25), _prediccion(),
+            _prediccion(fecha=MANANA), 20.0,
+        )
+        assert not [
+            t for t in plan.tramos
+            if t.fecha == MANANA and t.accion == ACCION_CARGA_RED
+        ]
+        assert not any("cobertura punta" in m for m in plan.motivos)
+
+    def test_tapa_dura_de_precio_bloquea(self):
+        precios = self._precios_punta_tarde()
+        plan = _planificador(
+            soc_objetivo_madrugada=0, precio_max_compra=0.2
+        ).planificar(
+            HOY, precios, precios, _prediccion(),
+            _prediccion(fecha=MANANA), 20.0,
+        )
+        assert not [
+            t for t in plan.tramos
+            if t.fecha == MANANA and t.accion == ACCION_CARGA_RED
+        ]
+
+    def test_rescate_de_ultima_hora(self):
+        """Ventana mayormente cara (0,40 > tope barato) con solo un
+        valle corto: el rescate de la última hora carga a 0,40 (por
+        debajo del tope económico 0,48·η) si el objetivo no llegó."""
+        precios = [0.24] * 96
+        for t in range(56, 96):  # 14:00 en adelante más caro
+            precios[t] = 0.40
+        for t in range(72, 84):  # punta 18:00-21:00
+            precios[t] = 0.48
+        plan = _planificador(
+            soc_objetivo_madrugada=0
+        ).planificar(
+            HOY, precios, precios, _prediccion(),
+            _prediccion(fecha=MANANA), 20.0,
+        )
+        rescates = [
+            t for t in plan.tramos
+            if t.fecha == MANANA
+            and t.accion == ACCION_CARGA_RED
+            and t.tramo >= 68  # última hora antes de la punta
+        ]
+        assert rescates, "el rescate debe cargar en la última hora"
+        assert all(
+            abs(t.precio_referencia_eur_kwh - 0.40) < 1e-9
+            for t in rescates
+        )
+
+    def test_objetivo_al_tope_con_aerotermia(self):
+        """Consumo de punta alto (3 kW × 3 h): el objetivo modulado
+        sube casi al tope — la ventana carga hasta ~91 %."""
+        consumo = [_percentiles(300.0)] * 96
+        for i in range(72, 84):  # 18:00-21:00 aerotermia
+            consumo[i] = _percentiles(3000.0)
+        prediccion = PrediccionDia(
+            fecha=MANANA, consumo=consumo,
+            fv=[_percentiles(0.0)] * 96, fuente_fv="perfil",
+        )
+        precios = self._precios_punta_tarde()
+        plan = _planificador(
+            soc_objetivo_madrugada=0
+        ).planificar(
+            HOY, precios, precios, _prediccion(), prediccion, 20.0,
+        )
+        ventana = [
+            t for t in plan.tramos
+            if t.fecha == MANANA and 48 <= t.tramo < 72
+        ]
+        assert max(t.soc_previsto_pct for t in ventana) >= 90.0
+
+    def test_hoy_solo_tramos_futuros(self):
+        """Plan a las 12:55 de HOY real: la cobertura no toca los
+        tramos pasados (0.18.1) y carga en el llano futuro."""
+
+        class _Reloj1255:
+            @staticmethod
+            def now(tz=None):
+                return datetime(2026, 10, 21, 12, 55).astimezone()
+
+        precios = self._precios_punta_tarde()
+        with patch(
+            "custom_components.optimizador_bateria_omie.planificador"
+            ".datetime",
+            _Reloj1255,
+        ):
+            plan = _planificador(
+                soc_objetivo_madrugada=0
+            ).planificar(
+                HOY, precios, None, _prediccion(), None, 20.0,
+            )
+        cargas = [
+            t for t in plan.tramos if t.accion == ACCION_CARGA_RED
+        ]
+        assert cargas, "la cobertura debe recargar en el llano futuro"
+        # 12:55 → tramo 51 en curso (cuenta como futuro): solo la
+        # ventana de cobertura, nada del pasado congelado (0.18.1)
+        assert all(51 <= t.tramo < 72 for t in cargas)

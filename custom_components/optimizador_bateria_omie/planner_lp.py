@@ -35,7 +35,7 @@ soc_objetivo_madrugada_efectivo`` al fin de la ventana de madrugada de
 cada día del horizonte (mismo objetivo modulado que el greedy). El LP
 elige los tramos más baratos que cumplen la garantía.
 """
-# versión 0.18.1
+# versión 0.19.0
 
 import logging
 import math
@@ -55,7 +55,9 @@ from custom_components.optimizador_bateria_omie.planificador import (
     ParametrosPlanner,
     Plan,
     PlanTramo,
+    _bloque_punta,
     soc_objetivo_madrugada_efectivo,
+    soc_objetivo_punta_efectivo,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -274,6 +276,61 @@ class PlanificadorLP:
             problema += (
                 soc[offsets[d] + fin_tramo] >= objetivo
             ), f"madrugada_{d}"
+
+        # 0.19.0 — cobertura de la punta de tarde: SOC al arranque
+        # del bloque punta (tramos >= 90 % del máximo del día desde
+        # las 16:00) >= objetivo efectivo. El solver reparte la carga
+        # en los tramos más baratos de la ventana previa por sí solo:
+        # no necesita tope de ventana ni rescate de última hora.
+        for d, (fecha_dia, precios_dia, prediccion_dia) in (
+            enumerate(dias)
+        ):
+            tramo_actual = ahora.hour * 4 + ahora.minute // 15
+            primer = (
+                tramo_actual if d == 0 and fecha_dia == ahora.date()
+                else 0
+            )
+            bloque = _bloque_punta(
+                [float(p) for p in precios_dia], primer
+            )
+            objetivo = soc_objetivo_punta_efectivo(
+                self.p, prediccion_dia, bloque
+            )
+            if bloque is None or objetivo is None:
+                continue
+            if d == 0 and fecha_dia == ahora.date() and (
+                bloque[0] <= tramo_actual
+            ):
+                continue
+            # Rentabilidad (0.19.0): cubrir la punta con batería
+            # cuesta p/η_rt por kWh — la restricción solo se impone
+            # si algún tramo de la ventana puede cargar por debajo
+            # de precio_mín_bloque · η_rt y de la tapa dura; en día
+            # plano no aplica (y evita infactibilidades cuando el
+            # guardarríl de precio bloquea toda la carga).
+            precio_bloque_min = min(
+                precios_dia[bloque[0]:bloque[1] + 1]
+            )
+            tope_economico = precio_bloque_min * (
+                self.p.eficiencia_round_trip / 100.0
+            )
+            ventana = range(
+                max(
+                    bloque[0]
+                    - self.p.ventana_cobertura_punta_h * 4,
+                    primer,
+                ),
+                bloque[0],
+            )
+            if not any(
+                float(precios_dia[t]) <= tope_economico
+                and float(precios_dia[t]) <= self.p.precio_max_compra
+                for t in ventana
+            ):
+                continue
+            problema += (
+                soc[offsets[d] + bloque[0]] >= objetivo
+            ), f"punta_{d}"
 
         # Objetivo: coste neto del horizonte (§5.6: compra = venta) con
         # VALOR RESIDUAL de la SOC final (0.15.2): sin él, el LP

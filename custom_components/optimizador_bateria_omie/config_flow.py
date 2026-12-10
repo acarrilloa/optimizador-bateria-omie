@@ -1,5 +1,5 @@
 """Flujo de configuración para la integración Optimizador Batería OMIE."""
-# versión 0.17.0
+# versión 0.19.0
 
 from typing import Any
 
@@ -67,6 +67,7 @@ from custom_components.optimizador_bateria_omie.const import (
     CONF_SOC_STOP_CARGA_DEFAULT,
     CONF_TELEMETRY_SOURCE,
     CONF_TOU_VSTOP_V,
+    CONF_VENTANA_COBERTURA_PUNTA_H,
     CONF_VENTANA_HISTORICO,
     CONF_VERIFY_TOLERANCIA,
     CONF_VOLTAJE_BATERIA_NOMINAL,
@@ -116,6 +117,7 @@ from custom_components.optimizador_bateria_omie.const import (
     DEFAULT_SOC_OBJETIVO_MADRUGADA,
     DEFAULT_SOC_RECUPERACION,
     DEFAULT_USAR_CACHE,
+    DEFAULT_VENTANA_COBERTURA_PUNTA_H,
     DEFAULT_VENTANA_HISTORICO,
     DEFAULT_VERIFY_TOLERANCIA,
     DEFAULT_VOLTAJE_BATERIA_NOMINAL,
@@ -243,6 +245,12 @@ CONFIG_SCHEMA = vol.Schema(
         vol.Optional(
             CONF_FIN_VENTANA_MADRUGADA_H,
             default=DEFAULT_FIN_VENTANA_MADRUGADA_H,
+        ): vol.All(vol.Coerce(int), vol.Range(min=0, max=12)),
+        # 0.19.0: cobertura garantizada de la punta de tarde — horas
+        # antes del bloque punta en las que se recarga (0 = desactivada)
+        vol.Optional(
+            CONF_VENTANA_COBERTURA_PUNTA_H,
+            default=DEFAULT_VENTANA_COBERTURA_PUNTA_H,
         ): vol.All(vol.Coerce(int), vol.Range(min=0, max=12)),
         # 0.16.1: volt-stop de los puntos ToU (D2) — 0 = default 4900;
         # probar 5350 si la carga se techa en el 70 %

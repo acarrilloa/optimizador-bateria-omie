@@ -76,10 +76,20 @@ no desde su inicio — el 9-dic habría esperado al llano de 15:00
 (0,24) en vez de cargar a 0,31. Esto evita el «cronológico ciego» de
 la madrugada (allí aceptable: el valle nocturno es plano).
 
+**Filtro de rentabilidad** (añadido en la implementación): cubrir la
+punta con batería cargada a `p` cuesta `p/η_rt` por kWh servido —
+solo compensa si `p < precio_mín_bloque · η_rt`. En un día de precios
+planos la cobertura pierde η y **no aplica** (la garantía tampoco
+tapa con el objetivo; sin tramos rentables en la ventana el objetivo
+pasa a `None` y no se publica motivo). En el LP este pre-check evita
+además infactibilidades cuando el guardarraíl de precio bloquea toda
+la carga de la ventana.
+
 **Rescate de última hora**: si el tramo está en la última hora antes
-de la punta y aún `soc < objetivo − histéresis`, la carga dispara al
-precio que sea dentro de la tapa dura (`precio_max_compra`): mejor
-0,31 garantizado que una punta a 0,48 descubierta.
+de la punta y aún `soc < objetivo − histéresis`, la carga dispara a
+cualquier precio dentro de la tapa dura (`precio_max_compra`) y del
+filtro de rentabilidad: mejor 0,31 garantizado que una punta a 0,48
+descubierta.
 
 Al pasar el plan a `motivos`: «cobertura punta HH:MM: objetivo X %».
 
